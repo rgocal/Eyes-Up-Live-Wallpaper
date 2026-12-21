@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer bezel ring (safe-zone fitted) -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,23.8A30.2,30.2 0 1,1 53.99,23.8ZM54,27.0A27.0,27.0 0 1,1 53.99,27.0Z" />
+
+    <!-- Retina glyph with central pupil cutout -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,37.8L65.8,49.9L65.8,58.1L54,70.2L42.2,58.1L42.2,49.9ZM54,49.8A4.2,4.2 0 1,1 53.99,49.8Z" />
+
+    <!-- Core dot -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M54,51.7A2.3,2.3 0 1,1 53.99,51.7Z" />
+</vector>

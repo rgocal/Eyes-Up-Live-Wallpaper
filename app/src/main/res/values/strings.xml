@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">EyesUpLive</string>
+    <string name="wallpaper_description">An interactive fan-made Ghost live wallpaper. Unofficial creation not affiliated with or endorsed by Bungie. All Destiny assets belong to Bungie, Inc.</string>
+    <string name="disclaimer_button_description">Project disclaimer and app info</string>
+    <string name="disclaimer_title">About &amp; Disclaimer</string>
+    <string name="disclaimer_app_description">Eyes Up Live is an unofficial, fan-made live wallpaper creation inspired by Destiny.</string>
+    <string name="disclaimer_legal_notice">This project is not affiliated with, sponsored by, or endorsed by Bungie, Inc. All Destiny names, likenesses, and assets belong to Bungie, Inc.</string>
+    <string name="disclaimer_close">Close</string>
+</resources>

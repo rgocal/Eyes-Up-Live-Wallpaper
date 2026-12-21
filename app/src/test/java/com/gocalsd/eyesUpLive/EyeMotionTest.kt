@@ -1,0 +1,871 @@
+package com.gocalsd.eyesUpLive
+
+import android.os.BatteryManager
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.hypot
+import kotlin.random.Random
+
+class EyeMotionTest {
+    @Test
+    fun gazeTracksTouchAndStaysInsideLens() {
+        val motion = EyeMotion()
+        motion.advance(0)
+        motion.lookAt(100f, 0f, 100f, 100f, 0, true)
+        for (time in 1..60) motion.advance(time * 16L)
+        assertTrue(motion.gazeX > 0.15f)
+        assertTrue(motion.gazeY < -0.15f)
+        assertTrue(hypot(motion.gazeX, motion.gazeY) <= 0.24f)
+    }
+
+    @Test
+    fun heldTouchDoesNotRecenterUntilFourSecondsAfterRelease() {
+        val motion = EyeMotion()
+        motion.lookAt(100f, 50f, 100f, 100f, 0, true)
+        for (time in 0..500) motion.advance(time * 16L)
+        assertTrue(motion.gazeX > 0.23f)
+        motion.release(8_000)
+        for (time in 501..740) motion.advance(time * 16L)
+        assertTrue(motion.gazeX > 0.23f)
+        for (time in 741..900) motion.advance(time * 16L)
+        assertTrue(motion.gazeX < 0.01f)
+    }
+
+    @Test
+    fun randomlyTimedBlinksCloseAndReopenWithoutInterruptingGaze() {
+        val motion = EyeMotion(Random(7))
+        motion.lookAt(100f, 50f, 100f, 100f, 0, true)
+        var blinkCount = 0
+        var fullyClosed = false
+        var reopened = false
+        var wasBlinking = false
+        for (frame in 0..1600) {
+            motion.advance(frame * 25L)
+            val blinking = motion.blink > 0f
+            if (blinking && !wasBlinking) blinkCount++
+            if (motion.blink == 1f) fullyClosed = true
+            if (wasBlinking && !blinking) reopened = true
+            assertTrue(motion.blink in 0f..1f)
+            wasBlinking = blinking
+        }
+        assertTrue(blinkCount >= 2)
+        assertTrue(fullyClosed)
+        assertTrue(reopened)
+        assertTrue(motion.gazeX > 0.23f)
+    }
+
+    @Test
+    fun motionUsesElapsedTimeAndPausesWithoutJumping() {
+        val fast = EyeMotion()
+        val slow = EyeMotion()
+        fast.lookAt(100f, 50f, 100f, 100f, 0, false)
+        slow.lookAt(100f, 50f, 100f, 100f, 0, false)
+        for (time in 0..100) fast.advance(time * 5L)
+        for (time in 0..10) slow.advance(time * 50L)
+        assertEquals(fast.gazeX, slow.gazeX, 0.0001f)
+        assertEquals(fast.phase, slow.phase, 0.0001f)
+        val gazeBeforePause = fast.gazeX
+        fast.pause(500)
+        fast.advance(20_000)
+        assertEquals(gazeBeforePause, fast.gazeX, 0.0001f)
+    }
+
+    @Test
+    fun gyroDeadzoneIgnoresStationarySensorNoise() {
+        val motion = EyeMotion()
+        motion.advance(0)
+        for (frame in 1..60) {
+            val time = frame * 16L
+            motion.onGyroscope(0.05f, time)
+            motion.advance(time)
+        }
+        assertEquals(0f, motion.flare, 0.0001f)
+        assertEquals(0f, motion.backgroundSpin, 0.0001f)
+    }
+
+    @Test
+    fun gentleMovementFlaresSlightlyWithoutSpinningBackgroundShell() {
+        val motion = EyeMotion()
+        motion.advance(0)
+        for (frame in 1..30) {
+            val time = frame * 16L
+            motion.onGyroscope(0.45f, time)
+            motion.advance(time)
+        }
+        assertTrue(motion.flare > 0.02f)
+        assertEquals(0f, motion.backgroundSpin, 0.0001f)
+    }
+
+    @Test
+    fun gyroMovementFlaresShellAndAcceleratesBackgroundSpin() {
+        val motion = EyeMotion()
+        motion.advance(0)
+        var maxFlare = 0f
+        var sawSpinProgress = false
+        var previousSpin = 0f
+        var initialDelta = 0f
+        var laterDelta = 0f
+
+        for (frame in 1..30) {
+            val time = frame * 16L
+            motion.onGyroscope(2.5f, time)
+            motion.advance(time)
+            maxFlare = maxOf(maxFlare, motion.flare)
+            val delta = (motion.backgroundSpin - previousSpin + 360f) % 360f
+            if (frame == 2) initialDelta = delta
+            if (frame == 20) laterDelta = delta
+            if (delta > 0f) sawSpinProgress = true
+            previousSpin = motion.backgroundSpin
+        }
+
+        assertTrue("Expected flare > 0.5, was $maxFlare", maxFlare > 0.5f)
+        assertTrue("Expected background spin to advance", sawSpinProgress)
+        assertTrue("Expected spin to accelerate ($initialDelta -> $laterDelta)", laterDelta > initialDelta)
+    }
+
+    @Test
+    fun gyroFlareAndSpinSettleBackToRestWhenMovementStops() {
+        val motion = EyeMotion()
+        motion.advance(0)
+        for (frame in 1..20) {
+            val time = frame * 16L
+            motion.onGyroscope(3.0f, time)
+            motion.advance(time)
+        }
+        assertTrue(motion.flare > 0.5f)
+
+        // Advance 5 seconds with no gyro movement
+        for (frame in 21..350) {
+            motion.advance(frame * 16L)
+        }
+        assertEquals(0f, motion.flare, 0.001f)
+        assertEquals(0f, motion.backgroundSpin, 0.001f)
+    }
+
+    @Test
+    fun retinaFocusDoesNothingWhenDisabled() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..400) {
+            motion.advance(frame * 25L, eyeFocusEnabled = false)
+            assertEquals(1f, motion.eyeFocusScale, 0.0001f)
+            assertEquals(0f, motion.eyeFlare, 0.0001f)
+        }
+    }
+
+    @Test
+    fun retinaFocusRandomlyAdjustsScaleAndFlaresWhenEnabled() {
+        val motion = EyeMotion(Random(7))
+        var minScale = 1f
+        var maxScale = 1f
+        var maxFlare = 0f
+        var settledAfterFlare = false
+        var sawFlare = false
+
+        for (frame in 0..600) {
+            motion.advance(frame * 25L, eyeFocusEnabled = true)
+            minScale = minOf(minScale, motion.eyeFocusScale)
+            maxScale = maxOf(maxScale, motion.eyeFocusScale)
+            maxFlare = maxOf(maxFlare, motion.eyeFlare)
+            if (motion.eyeFlare > 0.5f) sawFlare = true
+            if (sawFlare && motion.eyeFlare == 0f && motion.eyeFocusScale == 1f) {
+                settledAfterFlare = true
+            }
+            assertTrue(motion.eyeFlare in 0f..1f)
+        }
+
+        assertTrue("Expected retina constriction, minScale=$minScale", minScale < 0.85f)
+        assertTrue("Expected retina dilation, maxScale=$maxScale", maxScale > 1.10f)
+        assertTrue("Expected retina flare peak, maxFlare=$maxFlare", maxFlare > 0.9f)
+        assertTrue("Expected focus to settle back to rest after flaring", settledAfterFlare)
+    }
+
+    @Test
+    fun retinaStretchDoesNothingWhenDisabled() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..400) {
+            motion.advance(frame * 25L, eyeStretchEnabled = false)
+            assertEquals(0f, motion.retinaStretch, 0.0001f)
+        }
+    }
+
+    @Test
+    fun retinaStretchSeparatesAndRetractsWhenEnabled() {
+        val motion = EyeMotion(Random(7))
+        var maxStretch = 0f
+        var sawStretch = false
+        var settledAfterStretch = false
+
+        for (frame in 0..600) {
+            motion.advance(frame * 25L, eyeStretchEnabled = true)
+            maxStretch = maxOf(maxStretch, motion.retinaStretch)
+            if (motion.retinaStretch > 0.8f) sawStretch = true
+            if (sawStretch && motion.retinaStretch == 0f) {
+                settledAfterStretch = true
+            }
+            assertTrue(motion.retinaStretch in 0f..1f)
+        }
+
+        assertTrue("Expected retina stretch peak > 0.9, was $maxStretch", maxStretch > 0.9f)
+        assertTrue("Expected stretch to retract back to 0", settledAfterStretch)
+    }
+
+    @Test
+    fun rustBuildsUpOverTimeAndClearsWhenDisabled() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..600) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.RUST)
+        }
+        assertTrue("Expected heavy rust buildup, was ${motion.rustLevel}", motion.rustLevel > 0.9f)
+        motion.advance(30_100L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.rustLevel, 0.0001f)
+    }
+
+    @Test
+    fun rustMakesGazeAndShellAnimationSluggish() {
+        val clean = EyeMotion(Random(7))
+        val rusted = EyeMotion(Random(7))
+
+        for (frame in 0..600) {
+            val time = frame * 50L
+            clean.advance(time, shellEffect = ShellEffect.NONE)
+            rusted.advance(time, shellEffect = ShellEffect.RUST)
+        }
+        assertTrue(rusted.rustLevel > 0.95f)
+
+        val phaseCleanStart = clean.phase
+        val phaseRustedStart = rusted.phase
+        clean.lookAt(100f, 50f, 100f, 100f, 30_000L, true)
+        rusted.lookAt(100f, 50f, 100f, 100f, 30_000L, true)
+        for (step in 1..10) {
+            val time = 30_000L + step * 25L
+            clean.advance(time, shellEffect = ShellEffect.NONE)
+            rusted.advance(time, shellEffect = ShellEffect.RUST)
+        }
+
+        val cleanPhaseDelta = (clean.phase - phaseCleanStart + 1f) % 1f
+        val rustedPhaseDelta = (rusted.phase - phaseRustedStart + 1f) % 1f
+        assertTrue("Expected sluggish gaze under rust (${rusted.gazeX} vs ${clean.gazeX})", rusted.gazeX < clean.gazeX * 0.45f)
+        assertTrue("Expected slower animation phase under rust ($rustedPhaseDelta vs $cleanPhaseDelta)", rustedPhaseDelta < cleanPhaseDelta * 0.4f)
+    }
+
+    @Test
+    fun shakingShedsRustEmitsFallingFlakesAndRevivesGhost() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..600) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.RUST)
+        }
+        assertTrue(motion.rustLevel > 0.95f)
+
+        var sawFallingFlakes = false
+        var peakReviveGlow = 0f
+        for (step in 1..40) {
+            val time = 30_000L + step * 50L
+            motion.onShake(0.95f, time)
+            motion.advance(time, shellEffect = ShellEffect.RUST)
+            if (motion.rustParticles.isNotEmpty()) sawFallingFlakes = true
+            peakReviveGlow = maxOf(peakReviveGlow, motion.reviveGlow)
+        }
+
+        assertEquals(0f, motion.rustLevel, 0.0001f)
+        assertTrue("Expected rust flakes to fall off during shake", sawFallingFlakes)
+        assertTrue("Expected revival glow surge when rust cleared, was $peakReviveGlow", peakReviveGlow > 0.75f)
+    }
+
+    @Test
+    fun frostBuildsUpEmitsMistAndClearsWhenDisabled() {
+        val motion = EyeMotion(Random(7))
+        var sawFrostMist = false
+        for (frame in 0..600) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.FROST)
+            if (motion.frostParticles.any { it.kind == FrostParticleKind.MIST }) {
+                sawFrostMist = true
+            }
+        }
+        assertTrue("Expected heavy frost buildup, was ${motion.frostLevel}", motion.frostLevel > 0.9f)
+        assertTrue("Expected ambient frost mist particles to be emitted", sawFrostMist)
+        motion.advance(30_100L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.frostLevel, 0.0001f)
+    }
+
+    @Test
+    fun frostSlowsGazeAndShellAnimation() {
+        val clean = EyeMotion(Random(7))
+        val frosted = EyeMotion(Random(7))
+
+        for (frame in 0..600) {
+            val time = frame * 50L
+            clean.advance(time, shellEffect = ShellEffect.NONE)
+            frosted.advance(time, shellEffect = ShellEffect.FROST)
+        }
+        assertTrue(frosted.frostLevel > 0.95f)
+
+        val phaseCleanStart = clean.phase
+        val phaseFrostedStart = frosted.phase
+        clean.lookAt(100f, 50f, 100f, 100f, 30_000L, true)
+        frosted.lookAt(100f, 50f, 100f, 100f, 30_000L, true)
+        for (step in 1..10) {
+            val time = 30_000L + step * 25L
+            clean.advance(time, shellEffect = ShellEffect.NONE)
+            frosted.advance(time, shellEffect = ShellEffect.FROST)
+        }
+
+        val cleanPhaseDelta = (clean.phase - phaseCleanStart + 1f) % 1f
+        val frostedPhaseDelta = (frosted.phase - phaseFrostedStart + 1f) % 1f
+        assertTrue("Expected sluggish gaze under frost (${frosted.gazeX} vs ${clean.gazeX})", frosted.gazeX < clean.gazeX * 0.45f)
+        assertTrue("Expected slower animation phase under frost ($frostedPhaseDelta vs $cleanPhaseDelta)", frostedPhaseDelta < cleanPhaseDelta * 0.4f)
+    }
+
+    @Test
+    fun shakingShattersIceEmitsShardsAndFreesGhost() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..600) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.FROST)
+        }
+        assertTrue(motion.frostLevel > 0.95f)
+
+        var sawIceShards = false
+        var peakReviveGlow = 0f
+        for (step in 1..40) {
+            val time = 30_000L + step * 50L
+            motion.onShake(0.95f, time)
+            motion.advance(time, shellEffect = ShellEffect.FROST)
+            if (motion.frostParticles.any { it.kind == FrostParticleKind.ICE_SHARD }) {
+                sawIceShards = true
+            }
+            peakReviveGlow = maxOf(peakReviveGlow, motion.reviveGlow)
+        }
+
+        assertEquals(0f, motion.frostLevel, 0.0001f)
+        assertTrue("Expected ice shards to shatter off during shake", sawIceShards)
+        assertTrue("Expected revival glow surge when ice shattered, was $peakReviveGlow", peakReviveGlow > 0.75f)
+    }
+
+    @Test
+    fun electricalSurgeActivatesAndFlaresSpikesOnShake() {
+        val motion = EyeMotion(Random(7))
+        var sawAmbientSparks = false
+        var sawAmbientArcs = false
+        var maxIdleArcs = 0
+        for (frame in 0..40) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+            if (motion.surgeSparks.isNotEmpty()) sawAmbientSparks = true
+            if (motion.surgeArcs.isNotEmpty()) sawAmbientArcs = true
+            maxIdleArcs = maxOf(maxIdleArcs, motion.surgeArcs.size)
+        }
+        assertTrue("Expected surge level near 1, was ${motion.surgeLevel}", motion.surgeLevel > 0.95f)
+        assertTrue("Expected ambient surge sparks", sawAmbientSparks)
+        assertTrue("Expected intermittent random static arcs at idle", sawAmbientArcs)
+        assertTrue("Expected sparse intermittent arcs at idle (<= 8), was $maxIdleArcs", maxIdleArcs <= 8)
+        assertEquals(0f, motion.surgeFlare, 0.0001f)
+
+        var maxShakeArcs = 0
+        for (step in 0..8) {
+            val time = 2_050L + step * 33L
+            motion.onShake(0.92f, time)
+            motion.advance(time, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+            maxShakeArcs = maxOf(maxShakeArcs, motion.surgeArcs.size)
+        }
+        assertTrue("Expected shake to spike surgeFlare, was ${motion.surgeFlare}", motion.surgeFlare > 0.85f)
+        assertTrue("Expected shake to spawn more static arcs ($maxShakeArcs > $maxIdleArcs)", maxShakeArcs > maxIdleArcs)
+
+        // Advance without shaking; surgeFlare should decay back toward 0 while surgeLevel remains active
+        for (step in 1..80) {
+            motion.advance(2_350L + step * 50L, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        }
+        assertTrue("Expected surgeFlare to decay after shake, was ${motion.surgeFlare}", motion.surgeFlare < 0.05f)
+        assertTrue("Expected surgeLevel to remain active, was ${motion.surgeLevel}", motion.surgeLevel > 0.95f)
+
+        motion.advance(6_400L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.surgeLevel, 0.0001f)
+        assertEquals(0f, motion.surgeFlare, 0.0001f)
+    }
+
+    @Test
+    fun cosmicActivatesAndFlaresStardustOnShake() {
+        val motion = EyeMotion(Random(7))
+        var sawAmbientMotes = false
+        var maxIdleMotes = 0
+        for (frame in 0..40) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.COSMIC)
+            if (motion.cosmicMotes.isNotEmpty()) sawAmbientMotes = true
+            maxIdleMotes = maxOf(maxIdleMotes, motion.cosmicMotes.size)
+        }
+        assertTrue("Expected cosmic level near 1, was ${motion.cosmicLevel}", motion.cosmicLevel > 0.95f)
+        assertTrue("Expected ambient stardust motes", sawAmbientMotes)
+        assertEquals(0f, motion.cosmicFlare, 0.0001f)
+
+        var maxMotesOnShake = 0
+        for (step in 0..8) {
+            val time = 2_050L + step * 33L
+            motion.onShake(0.92f, time)
+            motion.advance(time, shellEffect = ShellEffect.COSMIC)
+            maxMotesOnShake = maxOf(maxMotesOnShake, motion.cosmicMotes.size)
+        }
+        assertTrue("Expected shake to spike cosmicFlare, was ${motion.cosmicFlare}", motion.cosmicFlare > 0.85f)
+        assertTrue("Expected shake to burst stardust motes ($maxMotesOnShake > $maxIdleMotes)", maxMotesOnShake > maxIdleMotes)
+
+        for (step in 1..80) {
+            motion.advance(2_350L + step * 50L, shellEffect = ShellEffect.COSMIC)
+        }
+        assertTrue("Expected cosmicFlare to decay after shake, was ${motion.cosmicFlare}", motion.cosmicFlare < 0.05f)
+        assertTrue("Expected cosmicLevel to remain active, was ${motion.cosmicLevel}", motion.cosmicLevel > 0.95f)
+
+        motion.advance(6_400L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.cosmicLevel, 0.0001f)
+        assertEquals(0f, motion.cosmicFlare, 0.0001f)
+        for (step in 1..40) {
+            motion.advance(6_400L + step * 50L, shellEffect = ShellEffect.NONE)
+        }
+        assertTrue("Expected cosmic motes to fade out when disabled", motion.cosmicMotes.isEmpty())
+    }
+
+    @Test
+    fun floraGrowsProgressivelyAndScattersPetalsOnShake() {
+        val motion = EyeMotion(Random(7))
+        for (frame in 0..8) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.FLORA)
+        }
+        val earlyFlora = motion.floraLevel
+        assertTrue("Expected initial moss/sprouts to appear quickly, was $earlyFlora", earlyFlora > 0.1f)
+
+        var sawAmbientParticles = false
+        var maxIdleParticles = 0
+        for (frame in 9..360) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.FLORA)
+            if (motion.floraParticles.isNotEmpty()) sawAmbientParticles = true
+            maxIdleParticles = maxOf(maxIdleParticles, motion.floraParticles.size)
+        }
+        assertTrue("Expected full floral overgrowth after ~18s, was ${motion.floraLevel}", motion.floraLevel > 0.95f)
+        assertTrue("Expected ambient pollen/petals during growth", sawAmbientParticles)
+        assertEquals(0f, motion.floraFlare, 0.0001f)
+
+        var maxShakeParticles = 0
+        var sawPetalsOnShake = false
+        for (step in 0..8) {
+            val time = 18_050L + step * 33L
+            motion.onShake(0.92f, time)
+            motion.advance(time, shellEffect = ShellEffect.FLORA)
+            maxShakeParticles = maxOf(maxShakeParticles, motion.floraParticles.size)
+            if (motion.floraParticles.any { it.kind == FloraParticleKind.PETAL }) {
+                sawPetalsOnShake = true
+            }
+        }
+        assertTrue("Expected shake to spike floraFlare, was ${motion.floraFlare}", motion.floraFlare > 0.85f)
+        assertTrue("Expected shake to scatter petals", sawPetalsOnShake)
+        assertTrue("Expected shake to burst more flora particles ($maxShakeParticles > $maxIdleParticles)", maxShakeParticles > maxIdleParticles)
+
+        for (step in 1..80) {
+            motion.advance(18_350L + step * 50L, shellEffect = ShellEffect.FLORA)
+        }
+        assertTrue("Expected floraFlare to decay after shake, was ${motion.floraFlare}", motion.floraFlare < 0.05f)
+        assertTrue("Expected floraLevel to remain grown, was ${motion.floraLevel}", motion.floraLevel > 0.95f)
+
+        motion.advance(22_400L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.floraLevel, 0.0001f)
+        assertEquals(0f, motion.floraFlare, 0.0001f)
+        for (step in 1..50) {
+            motion.advance(22_400L + step * 50L, shellEffect = ShellEffect.NONE)
+        }
+        assertTrue("Expected flora particles to fade out when disabled", motion.floraParticles.isEmpty())
+    }
+
+    @Test
+    fun solarRadiatesFlamesAndRandomScorchMarks() {
+        val motion = EyeMotion(Random(7))
+        var sawTopPlumes = false
+        var sawFlames = false
+        var sawEmbers = false
+        var sawSmoke = false
+        var sawScorches = false
+        var maxIdleScorches = 0
+        for (frame in 0..50) {
+            motion.advance(frame * 50L, shellEffect = ShellEffect.SOLAR)
+            if (motion.solarParticles.any { it.kind == SolarParticleKind.TOP_PLUME && it.y < -1.3f }) sawTopPlumes = true
+            if (motion.solarParticles.any { it.kind == SolarParticleKind.FLAME }) sawFlames = true
+            if (motion.solarParticles.any { it.kind == SolarParticleKind.EMBER }) sawEmbers = true
+            if (motion.solarParticles.any { it.kind == SolarParticleKind.SMOKE }) sawSmoke = true
+            if (motion.scorchMarks.isNotEmpty()) sawScorches = true
+            maxIdleScorches = maxOf(maxIdleScorches, motion.scorchMarks.size)
+        }
+        assertTrue("Expected solar level near 1, was ${motion.solarLevel}", motion.solarLevel > 0.95f)
+        assertTrue("Expected large top flame plumes", sawTopPlumes)
+        assertTrue("Expected radiating flames", sawFlames)
+        assertTrue("Expected rising embers", sawEmbers)
+        assertTrue("Expected rising smoke puffs", sawSmoke)
+        assertTrue("Expected random scorch marks", sawScorches)
+        assertEquals(0f, motion.solarFlare, 0.0001f)
+
+        var maxShakeScorches = 0
+        var maxShakeParticles = 0
+        for (step in 0..10) {
+            val time = 2_550L + step * 40L
+            motion.onShake(0.92f, time)
+            motion.advance(time, shellEffect = ShellEffect.SOLAR)
+            maxShakeScorches = maxOf(maxShakeScorches, motion.scorchMarks.size)
+            maxShakeParticles = maxOf(maxShakeParticles, motion.solarParticles.size)
+        }
+        assertTrue("Expected shake to spike solarFlare, was ${motion.solarFlare}", motion.solarFlare > 0.85f)
+        assertTrue("Expected shake to ignite more scorches ($maxShakeScorches > $maxIdleScorches)", maxShakeScorches > maxIdleScorches)
+        assertTrue("Expected shake to erupt flames & embers", maxShakeParticles >= 14)
+
+        for (step in 1..80) {
+            motion.advance(2_980L + step * 50L, shellEffect = ShellEffect.SOLAR)
+        }
+        assertTrue("Expected solarFlare to decay after shake, was ${motion.solarFlare}", motion.solarFlare < 0.05f)
+        assertTrue("Expected solarLevel to remain active, was ${motion.solarLevel}", motion.solarLevel > 0.95f)
+
+        motion.advance(7_050L, shellEffect = ShellEffect.NONE)
+        assertEquals(0f, motion.solarLevel, 0.0001f)
+        assertEquals(0f, motion.solarFlare, 0.0001f)
+        assertTrue("Expected scorch marks to clear when disabled", motion.scorchMarks.isEmpty())
+        for (step in 1..40) {
+            motion.advance(7_050L + step * 50L, shellEffect = ShellEffect.NONE)
+        }
+        assertTrue("Expected solar particles to fade out when disabled", motion.solarParticles.isEmpty())
+    }
+
+    @Test
+    fun batteryStateParsesChargingAndLowBatterySeverity() {
+        val healthy = BatteryState.fromExtras(
+            level = 80,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = 0,
+        )
+        assertEquals(0.80f, healthy.level, 0.0001f)
+        assertFalse(healthy.isCharging)
+        assertEquals(0f, healthy.lowBatterySeverity, 0.0001f)
+
+        val chargingLow = BatteryState.fromExtras(
+            level = 10,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_CHARGING,
+            plugged = BatteryManager.BATTERY_PLUGGED_USB,
+        )
+        assertTrue(chargingLow.isCharging)
+        assertEquals(0.10f, chargingLow.level, 0.0001f)
+        assertEquals(0f, chargingLow.lowBatterySeverity, 0.0001f)
+
+        val midLow = BatteryState(level = 0.125f, isCharging = false)
+        assertEquals(0.50f, midLow.lowBatterySeverity, 0.001f)
+
+        val critical = BatteryState(level = 0.04f, isCharging = false)
+        assertEquals(1f, critical.lowBatterySeverity, 0.0001f)
+
+        val full = BatteryState.fromExtras(
+            level = 100,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_FULL,
+            plugged = BatteryManager.BATTERY_PLUGGED_AC,
+        )
+        assertTrue(full.isCharging)
+        assertTrue(full.isFull)
+        assertEquals(1f, full.level, 0.0001f)
+    }
+
+    @Test
+    fun batteryChargingTracksProgressAndClearsGlitch() {
+        val motion = EyeMotion(Random(7))
+        motion.onBatteryChanged(BatteryState(level = 0.06f, isCharging = false))
+        for (frame in 0..80) {
+            motion.advance(frame * 33L)
+        }
+        assertTrue("Expected lowBatterySeverity > 0.85, was ${motion.lowBatterySeverity}", motion.lowBatterySeverity > 0.85f)
+
+        // Plugging in switches to charging, pulses reviveGlow, and clears flicker/glitch
+        motion.onBatteryChanged(BatteryState(level = 0.42f, isCharging = true))
+        assertTrue("Expected batteryCharging to be true", motion.batteryCharging)
+        assertTrue("Expected reviveGlow pulse on plug-in, was ${motion.reviveGlow}", motion.reviveGlow > 0.5f)
+        for (frame in 81..160) {
+            motion.advance(frame * 33L)
+        }
+        assertEquals(0.42f, motion.batteryLevel, 0.01f)
+        assertEquals(0f, motion.lowBatterySeverity, 0.01f)
+        assertEquals(1f, motion.eyeFlicker, 0.01f)
+        assertEquals(0f, motion.glitchIntensity, 0.01f)
+    }
+
+    @Test
+    fun lowBatteryFlickersEyeAndWorsensGlitchAsLevelDrops() {
+        val mildMotion = EyeMotion(Random(11))
+        mildMotion.onBatteryChanged(BatteryState(level = 0.16f, isCharging = false))
+        var mildMinFlicker = 1f
+        var mildMaxGlitch = 0f
+        var mildGlitchFrames = 0
+        for (frame in 0..240) {
+            mildMotion.advance(frame * 33L)
+            mildMinFlicker = minOf(mildMinFlicker, mildMotion.eyeFlicker)
+            mildMaxGlitch = maxOf(mildMaxGlitch, mildMotion.glitchIntensity)
+            if (mildMotion.glitchIntensity > 0.15f) mildGlitchFrames++
+        }
+
+        val criticalMotion = EyeMotion(Random(11))
+        criticalMotion.onBatteryChanged(BatteryState(level = 0.04f, isCharging = false))
+        var criticalMinFlicker = 1f
+        var criticalMaxGlitch = 0f
+        var criticalGlitchFrames = 0
+        var sawGlitchOffset = false
+        for (frame in 0..240) {
+            criticalMotion.advance(frame * 33L)
+            criticalMinFlicker = minOf(criticalMinFlicker, criticalMotion.eyeFlicker)
+            criticalMaxGlitch = maxOf(criticalMaxGlitch, criticalMotion.glitchIntensity)
+            if (criticalMotion.glitchIntensity > 0.15f) criticalGlitchFrames++
+            if (kotlin.math.abs(criticalMotion.glitchOffsetX) > 0.02f) sawGlitchOffset = true
+        }
+
+        assertTrue("Expected mild low battery to begin flickering ($mildMinFlicker < 0.85)", mildMinFlicker < 0.85f)
+        assertTrue("Expected critical battery to flicker deeper ($criticalMinFlicker < $mildMinFlicker)", criticalMinFlicker < mildMinFlicker)
+        assertTrue("Expected critical battery to drop near blackout ($criticalMinFlicker < 0.25)", criticalMinFlicker < 0.25f)
+        assertTrue("Expected critical battery to glitch stronger ($criticalMaxGlitch > $mildMaxGlitch)", criticalMaxGlitch > mildMaxGlitch)
+        assertTrue("Expected critical battery to glitch more frequently ($criticalGlitchFrames > $mildGlitchFrames)", criticalGlitchFrames > mildGlitchFrames)
+        assertTrue("Expected glitch offset displacement at critical battery", sawGlitchOffset)
+    }
+
+    @Test
+    fun unlockTriggersShellFlareSpinAndDecaysToRest() {
+        val motion = EyeMotion(Random(7))
+        motion.advance(0L)
+        motion.onUnlock(16L)
+
+        var peakFlare = 0f
+        var peakSpin = 0f
+        var peakReviveGlow = 0f
+        for (i in 1..25) {
+            motion.advance(i * 16L)
+            peakFlare = maxOf(peakFlare, motion.flare)
+            peakSpin = maxOf(peakSpin, motion.backgroundSpin)
+            peakReviveGlow = maxOf(peakReviveGlow, motion.reviveGlow)
+        }
+
+        assertTrue("Expected unlock to flare shell strongly ($peakFlare > 0.7)", peakFlare > 0.7f)
+        assertTrue("Expected unlock to trigger wake glow ($peakReviveGlow > 0.5)", peakReviveGlow > 0.5f)
+        assertTrue("Expected unlock to spin background shell ($peakSpin > 10)", peakSpin > 10f)
+
+        // Advance ~4 seconds without further input and confirm it settles back to rest
+        var now = 25 * 16L
+        repeat(120) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertTrue("Expected unlock flare to decay back near zero (${motion.flare})", motion.flare < 0.02f)
+    }
+
+    @Test
+    fun unlockRightBeforeVisibilityResumeStillFlares() {
+        val motion = EyeMotion(Random(9))
+        motion.advance(1_000L)
+        motion.pause(1_050L)
+
+        // ACTION_USER_PRESENT arrives 80ms before wallpaper becomes visible again
+        motion.onUnlock(5_000L)
+        motion.advance(5_080L, shellEffect = ShellEffect.COSMIC) // First frame after pause (establishes lastFrame)
+        var peakFlare = 0f
+        var peakCosmicFlare = 0f
+        for (i in 1..20) {
+            motion.advance(5_080L + i * 16L, shellEffect = ShellEffect.COSMIC)
+            peakFlare = maxOf(peakFlare, motion.flare)
+            peakCosmicFlare = maxOf(peakCosmicFlare, motion.cosmicFlare)
+        }
+
+        assertTrue("Expected unlock flare after pause ($peakFlare > 0.65)", peakFlare > 0.65f)
+        assertTrue("Expected cosmic shell effect wake pulse ($peakCosmicFlare > 0.35)", peakCosmicFlare > 0.35f)
+    }
+
+    @Test
+    fun staleUnlockExpiresWithoutFlaring() {
+        val motion = EyeMotion(Random(13))
+        motion.advance(1_000L)
+        motion.pause(1_050L)
+
+        // User unlocks into another app and only returns to home screen 10 seconds later
+        motion.onUnlock(2_000L)
+        motion.advance(12_000L)
+        var peakFlare = 0f
+        for (i in 1..20) {
+            motion.advance(12_000L + i * 16L)
+            peakFlare = maxOf(peakFlare, motion.flare)
+        }
+
+        assertEquals(0f, peakFlare, 0.001f)
+    }
+
+    @Test
+    fun deviceThermalStateMapsCoolAverageWarmAndHotThresholds() {
+        val cool = DeviceThermalState.fromRaw(batteryTempTenthsC = 210)
+        assertEquals(21.0f, cool.temperatureC, 0.01f)
+        assertEquals(0f, cool.heatStress, 0.001f)
+        assertTrue("Expected faster buildup when cool (${cool.frostBuildMultiplier})", cool.frostBuildMultiplier > 1.4f)
+        assertEquals(1f, cool.frostMaxLevel, 0.001f)
+        assertEquals(0f, cool.frostSelfBreakRate, 0.001f)
+
+        val normal = DeviceThermalState.fromRaw(batteryTempTenthsC = 310)
+        assertEquals(0f, normal.heatStress, 0.001f)
+        assertEquals(1f, normal.frostBuildMultiplier, 0.01f)
+        assertEquals(0f, normal.frostSelfBreakRate, 0.001f)
+
+        val aboveAverage = DeviceThermalState.fromRaw(batteryTempTenthsC = 370)
+        assertTrue("Expected positive heat stress above average (${aboveAverage.heatStress})", aboveAverage.heatStress > 0.1f)
+        assertTrue("Expected self-break rate above average (${aboveAverage.frostSelfBreakRate})", aboveAverage.frostSelfBreakRate > 0f)
+        assertTrue("Expected reduced frost ceiling (${aboveAverage.frostMaxLevel})", aboveAverage.frostMaxLevel < 1f)
+
+        val hot = DeviceThermalState.fromRaw(batteryTempTenthsC = 420)
+        assertTrue("Expected elevated heat stress when hot (${hot.heatStress})", hot.heatStress > 0.65f)
+        assertEquals(0f, hot.frostBuildMultiplier, 0.001f)
+        assertEquals(0f, hot.frostMaxLevel, 0.001f)
+        assertTrue("Expected fast self-break when hot (${hot.frostSelfBreakRate})", hot.frostSelfBreakRate > aboveAverage.frostSelfBreakRate)
+
+        val throttled = DeviceThermalState.fromRaw(
+            batteryTempTenthsC = 330,
+            thermalStatus = DeviceThermalState.THERMAL_STATUS_MODERATE,
+        )
+        assertEquals(0f, throttled.frostBuildMultiplier, 0.001f)
+        assertEquals(0f, throttled.frostMaxLevel, 0.001f)
+        assertTrue("Expected OS thermal throttling to raise heatStress (${throttled.heatStress})", throttled.heatStress >= 0.5f)
+    }
+
+    @Test
+    fun frostBuildsFasterWhenCoolAndNeverBuildsWhenInternalTempTooHigh() {
+        val coolMotion = EyeMotion(Random(21))
+        coolMotion.onThermalChanged(DeviceThermalState(temperatureC = 20.0f))
+
+        val warmEdgeMotion = EyeMotion(Random(21))
+        warmEdgeMotion.onThermalChanged(DeviceThermalState(temperatureC = 34.5f))
+
+        val hotMotion = EyeMotion(Random(21))
+        hotMotion.onThermalChanged(DeviceThermalState(temperatureC = 41.5f))
+
+        var now = 0L
+        repeat(150) { // ~5 seconds
+            now += 33L
+            coolMotion.advance(now, shellEffect = ShellEffect.FROST)
+            warmEdgeMotion.advance(now, shellEffect = ShellEffect.FROST)
+            hotMotion.advance(now, shellEffect = ShellEffect.FROST)
+        }
+
+        assertTrue(
+            "Expected cool device (${coolMotion.frostLevel}) to build frost faster than warm-normal (${warmEdgeMotion.frostLevel})",
+            coolMotion.frostLevel > warmEdgeMotion.frostLevel * 1.6f,
+        )
+        assertEquals(
+            "Expected hot device to never build up frost",
+            0f,
+            hotMotion.frostLevel,
+            0.0001f,
+        )
+    }
+
+    @Test
+    fun aboveAverageTemperatureBreaksOffExistingFrostAndStressesRetina() {
+        val motion = EyeMotion(Random(33))
+        motion.onThermalChanged(DeviceThermalState(temperatureC = 24.0f))
+
+        var now = 0L
+        // Build substantial frost while cool
+        repeat(350) {
+            now += 33L
+            motion.advance(now, shellEffect = ShellEffect.FROST)
+        }
+        val builtFrost = motion.frostLevel
+        assertTrue("Expected frost coat to build while cool ($builtFrost > 0.5)", builtFrost > 0.5f)
+        assertEquals(0f, motion.thermalStress, 0.01f)
+
+        // Device heats up above average internal temperature (no shake!)
+        motion.onThermalChanged(DeviceThermalState(temperatureC = 41.0f))
+        var sawThermalIceShard = false
+        var sawRetinaTremor = false
+        repeat(240) { // ~8 seconds
+            now += 33L
+            motion.advance(now, shellEffect = ShellEffect.FROST)
+            if (motion.frostParticles.any { it.kind == FrostParticleKind.ICE_SHARD }) {
+                sawThermalIceShard = true
+            }
+            if (kotlin.math.abs(motion.thermalJitterX) > 0.002f || kotlin.math.abs(motion.thermalJitterY) > 0.002f) {
+                sawRetinaTremor = true
+            }
+        }
+
+        assertTrue("Expected frost to fracture and shed ice shards on its own", sawThermalIceShard)
+        assertEquals("Expected existing frost to break off completely when hot", 0f, motion.frostLevel, 0.01f)
+        assertTrue("Expected retina thermal stress to rise (${motion.thermalStress})", motion.thermalStress > 0.55f)
+        assertTrue("Expected strained retina micro-tremor under heat", sawRetinaTremor)
+
+        // Cooling back down clears thermal stress cleanly
+        motion.onThermalChanged(DeviceThermalState(temperatureC = 30.0f))
+        repeat(150) {
+            now += 33L
+            motion.advance(now, shellEffect = ShellEffect.FROST)
+        }
+        assertTrue("Expected thermal stress to ease back down (${motion.thermalStress})", motion.thermalStress < 0.05f)
+    }
+
+    @Test
+    fun electricalSurgeChargingActivatesDistinctOverchargedFlare() {
+        val motion = EyeMotion(Random(42))
+        motion.onBatteryChanged(BatteryState(level = 0.65f, isCharging = false))
+        motion.advance(0L, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+
+        // While NOT charging, gyro movement flares normally but chargingSurgeFlare stays 0
+        var now = 0L
+        repeat(15) {
+            now += 33L
+            motion.onGyroscope(4.5f, now)
+            motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        }
+        assertTrue("Expected normal flare while unplugged (${motion.flare})", motion.flare > 0.5f)
+        assertEquals(0f, motion.chargingSurgeFlare, 0.001f)
+
+        // Plugging in while Electrical Surge is active triggers an immediate overcharged dynamo flare
+        motion.onBatteryChanged(BatteryState(level = 0.66f, isCharging = true))
+        now += 33L
+        motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        assertTrue(
+            "Expected immediate chargingSurgeFlare kick on plug-in (${motion.chargingSurgeFlare})",
+            motion.chargingSurgeFlare > 0.7f,
+        )
+
+        // Let it settle, then verify gyro movement while charging re-triggers chargingSurgeFlare
+        repeat(140) {
+            now += 33L
+            motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        }
+        assertTrue("Expected chargingSurgeFlare to decay when idle (${motion.chargingSurgeFlare})", motion.chargingSurgeFlare < 0.05f)
+
+        repeat(12) {
+            now += 33L
+            motion.onGyroscope(4.5f, now)
+            motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        }
+        assertTrue(
+            "Expected gyro flare while charging to energize chargingSurgeFlare (${motion.chargingSurgeFlare})",
+            motion.chargingSurgeFlare > 0.7f,
+        )
+        assertTrue("Expected orbital sparks during charging surge flare", motion.surgeSparks.isNotEmpty())
+
+        // Unplugging clears chargingSurgeFlare cleanly
+        motion.onBatteryChanged(BatteryState(level = 0.68f, isCharging = false))
+        repeat(45) {
+            now += 33L
+            motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+        }
+        assertTrue("Expected chargingSurgeFlare to clear after unplugging (${motion.chargingSurgeFlare})", motion.chargingSurgeFlare < 0.02f)
+    }
+
+    @Test
+    fun chargingSurgeFlareStaysZeroForOtherShellEffects() {
+        val motion = EyeMotion(Random(44))
+        motion.onBatteryChanged(BatteryState(level = 0.80f, isCharging = true))
+        motion.advance(0L, shellEffect = ShellEffect.COSMIC)
+
+        var now = 0L
+        repeat(20) {
+            now += 33L
+            motion.onGyroscope(4.5f, now)
+            motion.onShake(0.9f, now)
+            motion.advance(now, shellEffect = ShellEffect.COSMIC)
+        }
+
+        assertEquals(0f, motion.chargingSurgeFlare, 0.0001f)
+    }
+}

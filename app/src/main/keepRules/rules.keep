@@ -1,0 +1,12 @@
+# Add project specific R8 rules here.
+# AGP will combine all keep rule files in src/main/keepRules to pass to R8
+#
+# For more details, see
+#   https://d.android.com/r/tools/r8/keep-rules
+
+# Prevent R8 (AGP 9.1+ default class repackaging) from splitting Kotlin stdlib
+# multifile facade/part inheritance chains (such as CollectionsKt__*) across
+# packages, which can cause IllegalAccessError at startup on package-private
+# superclasses (e.g. Class kotlin.collections.<x> extended by <y> is inaccessible).
+-keep,allowshrinking,allowoptimization class kotlin.**Kt
+-keep,allowshrinking,allowoptimization class kotlin.**Kt__*

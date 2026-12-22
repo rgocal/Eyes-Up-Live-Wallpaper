@@ -1,5 +1,5 @@
 # Eyes-Up-Live-Wallpaper
-Have a Guardian's ghost companion on your android home screen. Inspired by Ghost in Bungie's Destiny, this little guy reacts to device movement, screen touch and monitors your device live specs. Built out of Kotlin Jetpack Compose.
+Have a ghost companion on your android home screen. Inspired by Ghost in Bungie's Destiny, this little guy reacts to device movement, Launcher screen touch and reacts to some of your device live specs. Built out of Kotlin Jetpack Compose.
 
 This is just a personal project for my portfolio to have fun demonstrating the capabilities of 2d model rendering with jetpack compose and to play around with animations and interaction of an object. There are no pre-existing assets used in this project. You are more than welcomed to contribute to the project in any way and I will review the changes.
 

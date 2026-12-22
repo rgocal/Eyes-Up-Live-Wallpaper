@@ -1,5 +1,7 @@
 package com.gocalsd.eyesUpLive
 
+import com.gocalsd.eyesUpLive.shell.ShellMotion
+import com.gocalsd.eyesUpLive.shell.SphereShellMotion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,5 +58,44 @@ class ShellMotionTest {
         assertEquals(before.right, after.right, 0.001f)
         assertEquals(before.bottom, after.bottom, 0.001f)
         assertEquals(before.left, after.left, 0.001f)
+    }
+
+    @Test
+    fun sphereMotionSeparatesCapLiftFromSideEnclosingQuadrantBloom() {
+        val rest = SphereShellMotion.at(phase = 0.0f)
+        val quadrantBloom = SphereShellMotion.at(phase = 0.19f)
+        val capLift = SphereShellMotion.at(phase = 0.43f)
+        val quadrantBloomB = SphereShellMotion.at(phase = 0.68f)
+
+        assertTrue(rest.sideHalfGapDeg <= 2.2f)
+        assertTrue(quadrantBloom.quadrantExpand > rest.quadrantExpand + 0.10f)
+        assertTrue(quadrantBloom.sideHalfGapDeg > rest.sideHalfGapDeg + 7f)
+        assertTrue(quadrantBloomB.sideHalfGapDeg > rest.sideHalfGapDeg + 7f)
+
+        // Caps lift independently during their own cycle window while quadrants stay enclosed
+        assertTrue(capLift.capExpand > quadrantBloom.capExpand + 0.15f)
+        assertTrue(capLift.sideHalfGapDeg < quadrantBloom.sideHalfGapDeg - 5f)
+        assertTrue(rest.capExpand >= 0f)
+        assertTrue(capLift.capExpand >= 0f)
+    }
+
+    @Test
+    fun sphereMotionFlareExpandsAndBuildupStiffensMovement() {
+        val normalFlare = SphereShellMotion.at(phase = 0.19f, flare = 0.8f, buildup = 0f)
+        val rustedFlare = SphereShellMotion.at(phase = 0.19f, flare = 0.8f, buildup = 1f)
+
+        assertTrue(normalFlare.quadrantExpand > rustedFlare.quadrantExpand)
+        assertTrue(normalFlare.capExpand > rustedFlare.capExpand)
+        assertTrue(normalFlare.sideHalfGapDeg > rustedFlare.sideHalfGapDeg)
+        assertTrue(normalFlare.gimbalScale > 1.05f)
+    }
+
+    @Test
+    fun sphereMotionIsContinuousAtCycleBoundary() {
+        val before = SphereShellMotion.at(0.99999f)
+        val after = SphereShellMotion.at(1.00001f)
+        assertEquals(before.quadrantExpand, after.quadrantExpand, 0.001f)
+        assertEquals(before.capExpand, after.capExpand, 0.001f)
+        assertEquals(before.sideHalfGapDeg, after.sideHalfGapDeg, 0.05f)
     }
 }

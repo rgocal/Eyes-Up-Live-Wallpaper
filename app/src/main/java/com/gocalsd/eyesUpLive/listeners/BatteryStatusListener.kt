@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.listeners
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -7,6 +7,13 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import androidx.core.content.ContextCompat
 
+/**
+ * Immutable snapshot of normalized battery charge and power state consumed by
+ * [com.gocalsd.eyesUpLive.retina.EyeMotion] and the rendering pipeline.
+ *
+ * Produced by [BatteryStatusListener] from Android sticky battery broadcasts and translated into
+ * low-battery glitch/flicker severity and charging tint overrides.
+ */
 data class BatteryState(
     val level: Float = 1f,
     val isCharging: Boolean = false,
@@ -58,6 +65,24 @@ data class BatteryState(
     }
 }
 
+/**
+ * Observes Android battery level and AC/USB power connection broadcasts and emits normalized
+ * [BatteryState] snapshots.
+ *
+ * ### Internal Mechanics
+ * - Subscribes with `ContextCompat.RECEIVER_NOT_EXPORTED` to `ACTION_BATTERY_CHANGED`,
+ *   `ACTION_POWER_CONNECTED`, and `ACTION_POWER_DISCONNECTED`.
+ * - Reads the sticky `ACTION_BATTERY_CHANGED` broadcast immediately inside [start] (and on
+ *   power plug/unplug events) so callers get an instant initial charge reading before waiting
+ *   for the next system battery tick.
+ *
+ * ### Inter-Class Communication
+ * - Managed by lifecycle visibility in both
+ *   [com.gocalsd.eyesUpLive.MainActivity] (`GhostEyePreview`) and
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService].
+ * - Invokes [onBatteryChanged], which feeds
+ *   [com.gocalsd.eyesUpLive.retina.EyeMotion.onBatteryChanged].
+ */
 internal class BatteryStatusListener(
     context: Context,
     private val onBatteryChanged: (BatteryState) -> Unit,

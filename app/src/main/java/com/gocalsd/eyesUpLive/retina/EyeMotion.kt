@@ -1,9 +1,25 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.retina
 
+import com.gocalsd.eyesUpLive.listeners.BatteryState
+import com.gocalsd.eyesUpLive.listeners.DeviceThermalState
+import com.gocalsd.eyesUpLive.listeners.FlashlightState
+import com.gocalsd.eyesUpLive.settings.GhostShellStyle
+import com.gocalsd.eyesUpLive.settings.ShellEffect
+import com.gocalsd.eyesUpLive.shell.SphereShellMotion
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.random.Random
 
+/**
+ * Core particle and surface-effect models simulated in normalized Ghost-radius coordinates by
+ * [EyeMotion] and rendered by the matching `com.gocalsd.eyesUpLive.shellEffects.*` classes
+ * during foreground/background shell passes.
+ */
 data class RustFlake(
     val x: Float,
     val y: Float,
@@ -134,7 +150,34 @@ data class SolarParticle(
     val seed: Int,
 )
 
-/** Tracks gaze in lens-radius units using monotonic timestamps in milliseconds. */
+/**
+ * Central frame-rate-independent simulation hub driving Ghost gaze, blinks, shell flare,
+ * environmental effects, and hardware-reactive animations.
+ *
+ * ### Internal Mechanics
+ * - **Time-Clamped Stepping**: [advance] computes frame deltas capped at 100 ms so background/resume
+ *   jumps never explode physics or particle pools.
+ * - **Gaze, Blink & Focus**: [lookAt] converts screen coordinates into lens-radius offsets; idle
+ *   wandering scans autonomously, periodic double/single blinks close the shutter (suppressed while
+ *   the flashlight is active), and sustained touch/gyro attention tightens [eyeFocusScale] and
+ *   [retinaStretch].
+ * - **Shell Flare & Spin**: Combines touch, unlock flare ([onUnlock]), gyroscope velocity
+ *   ([onGyroscope]), flashlight boost ([onFlashlightChanged]), and low-battery shutdown clamps into
+ *   [flare], [shellPhase], and [backgroundSpin].
+ * - **Environmental & Particle Simulation**: Advances buildup levels and bounded particle/scorch
+ *   pools for `RUST`, `FROST`, `ELECTRICAL_SURGE`, `COSMIC`, `FLORA`, and `SOLAR`, responding to
+ *   shake impulses ([onShake]) and device temperature ([onThermalChanged]).
+ * - **Power & Thermal Interpolation**: Smoothly interpolates [BatteryState] and [DeviceThermalState]
+ *   into [eyeFlicker], [glitchIntensity]/[glitchOffsetX]/[glitchOffsetY], [thermalStress], and
+ *   [chargingSurgeFlare].
+ *
+ * ### Inter-Class Communication
+ * - Receives inputs from [com.gocalsd.eyesUpLive.MainActivity] (`GhostEyePreview`) and
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService] (`GhostEngine`), plus all five
+ *   `com.gocalsd.eyesUpLive.listeners.*` observers.
+ * - Exposes read-only snapshot fields consumed by [GhostEye],
+ *   [com.gocalsd.eyesUpLive.shell.GhostShell] implementations, and `shellEffects.*`.
+ */
 internal class EyeMotion(private val random: Random = Random.Default) {
     var gazeX: Float = 0f
         private set
@@ -203,6 +246,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     var thermalJitterY: Float = 0f
         private set
     var deviceTemperatureC: Float = DeviceThermalState.DEFAULT_TEMPERATURE_C
+        private set
+    var flashlightLevel: Float = 0f
         private set
 
     private val flakes = mutableListOf<RustFlake>()
@@ -282,6 +327,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     private var thermalTremorTimer = 0f
     private var thermalTargetJitterX = 0f
     private var thermalTargetJitterY = 0f
+    private var currentFlashlightState = FlashlightState()
+    private var activeShellStyle = GhostShellStyle.CLASSIC
 
     fun lookAt(x: Float, y: Float, width: Float, height: Float, now: Long, isTouching: Boolean) {
         if (width <= 0f || height <= 0f) return
@@ -342,6 +389,13 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         }
     }
 
+    fun onFlashlightChanged(state: FlashlightState) {
+        currentFlashlightState = state
+        if (lastFrame == null) {
+            flashlightLevel = state.effectiveLevel
+        }
+    }
+
     fun release(now: Long) {
         if (touching) lastInteraction = now
         touching = false
@@ -359,7 +413,12 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         eyeFocusEnabled: Boolean = false,
         eyeStretchEnabled: Boolean = false,
         shellEffect: ShellEffect = ShellEffect.NONE,
+        shellStyle: GhostShellStyle = GhostShellStyle.CLASSIC,
     ) {
+        if (activeShellStyle != shellStyle) {
+            activeShellStyle = shellStyle
+            if (scorchList.isNotEmpty()) scorchList.clear()
+        }
         val previous = lastFrame
         lastFrame = now
         if (previous == null || now <= previous) return
@@ -411,6 +470,17 @@ internal class EyeMotion(private val random: Random = Random.Default) {
 
         updateBatteryState(elapsed)
         updateThermalState(elapsed)
+
+        val targetFlashlight = currentFlashlightState.effectiveLevel
+        val flashlightRate = if (targetFlashlight > flashlightLevel) {
+            FLASHLIGHT_ATTACK_RATE
+        } else {
+            FLASHLIGHT_DECAY_RATE
+        }
+        flashlightLevel += (targetFlashlight - flashlightLevel) * (1f - exp(-flashlightRate * elapsed))
+        if (flashlightLevel < 0.001f && targetFlashlight == 0f) {
+            flashlightLevel = 0f
+        }
 
         if (shellEffect == ShellEffect.RUST) {
             if (latestShake > 0.08f && rustLevel > 0f) {
@@ -708,7 +778,11 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             elapsedMillis
         }
 
-        blinkTime += blinkMillis
+        if (blinkTime < 0L && flashlightLevel > 0.25f) {
+            blinkTime = (blinkTime + blinkMillis).coerceAtMost(-1L)
+        } else {
+            blinkTime += blinkMillis
+        }
         blink = when {
             blinkTime < 0L -> 0f
             blinkTime < 100L -> blinkTime / 100f
@@ -755,14 +829,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             eyeFocusScale = 1f + (eyeFocusScale - 1f) * relax
             eyeFlare *= relax
             if (eyeFlare < 0.001f) eyeFlare = 0f
-            if (kotlin.math.abs(eyeFocusScale - 1f) < 0.001f) eyeFocusScale = 1f
+            if (abs(eyeFocusScale - 1f) < 0.001f) eyeFocusScale = 1f
         }
         if (glitchIntensity > 0.18f) {
-            val focusJitter = kotlin.math.sin(glitchSeed.toDouble()).toFloat() * 0.14f * glitchIntensity
+            val focusJitter = sin(glitchSeed.toDouble()).toFloat() * 0.14f * glitchIntensity
             eyeFocusScale = (eyeFocusScale + focusJitter).coerceIn(0.72f, 1.24f)
         }
         if (thermalStress > 0.10f) {
-            val strainPulse = kotlin.math.sin((phase * (10.0 + thermalStress * 12.0)) * kotlin.math.PI).toFloat()
+            val strainPulse = sin((phase * (10.0 + thermalStress * 12.0)) * PI).toFloat()
             val strainTighten = -0.055f * thermalStress + strainPulse * 0.028f * thermalStress
             eyeFocusScale = (eyeFocusScale + strainTighten).coerceIn(0.72f, 1.24f)
         }
@@ -803,7 +877,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             if (latestGyroLevel < 0.001f) latestGyroLevel = 0f
         }
 
-        val targetFlare = maxOf(
+        val nonFlashlightFlare = maxOf(
             latestGyroLevel * (1f - buildupLevel * 0.65f),
             unlockFlare,
             reviveGlow * 0.85f,
@@ -812,12 +886,16 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             floraFlare * 0.35f,
             solarFlare * 0.65f,
         )
+        val targetFlare = maxOf(
+            nonFlashlightFlare,
+            flashlightLevel * 0.92f,
+        )
         val flareRate = (if (targetFlare > flare) FLARE_ATTACK_RATE else FLARE_DECAY_RATE) *
-            if (reviveGlow > 0.1f || unlockFlare > 0.1f || chargingSurgeFlare > 0.1f) 1f else animationSpeedScale
+            if (reviveGlow > 0.1f || unlockFlare > 0.1f || chargingSurgeFlare > 0.1f || flashlightLevel > 0.1f) 1f else animationSpeedScale
         flare += (targetFlare - flare) * (1f - exp(-flareRate * elapsed))
         if (flare < 0.001f && targetFlare == 0f) flare = 0f
 
-        val activity = maxOf(flare, unlockFlare, chargingSurgeFlare, latestGyroLevel * (1f - buildupLevel * 0.65f))
+        val activity = maxOf(nonFlashlightFlare, unlockFlare, chargingSurgeFlare, latestGyroLevel * (1f - buildupLevel * 0.65f))
         val targetSpinVelocity = if (activity > SPIN_ACTIVATION_THRESHOLD) {
             val spinIntensity = ((activity - SPIN_ACTIVATION_THRESHOLD) / (1f - SPIN_ACTIVATION_THRESHOLD))
                 .coerceIn(0f, 1f)
@@ -871,15 +949,15 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         val targetStress = currentThermalState.heatStress
         val stressRate = if (targetStress > thermalStress) 2.8f else 2.2f
         thermalStress += (targetStress - thermalStress) * (1f - exp(-stressRate * elapsed))
-        if (kotlin.math.abs(targetStress - thermalStress) < 0.002f) {
+        if (abs(targetStress - thermalStress) < 0.002f) {
             thermalStress = targetStress
         }
 
         if (thermalStress <= 0.06f) {
             thermalJitterX *= exp(-14f * elapsed)
             thermalJitterY *= exp(-14f * elapsed)
-            if (kotlin.math.abs(thermalJitterX) < 0.0005f) thermalJitterX = 0f
-            if (kotlin.math.abs(thermalJitterY) < 0.0005f) thermalJitterY = 0f
+            if (abs(thermalJitterX) < 0.0005f) thermalJitterX = 0f
+            if (abs(thermalJitterY) < 0.0005f) thermalJitterY = 0f
             thermalTremorTimer = 0f
             return
         }
@@ -901,14 +979,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         batteryCharging = currentBatteryState.isCharging
         val targetLevel = currentBatteryState.level.coerceIn(0f, 1f)
         batteryLevel += (targetLevel - batteryLevel) * (1f - exp(-6f * elapsed))
-        if (kotlin.math.abs(targetLevel - batteryLevel) < 0.002f) {
+        if (abs(targetLevel - batteryLevel) < 0.002f) {
             batteryLevel = targetLevel
         }
 
         val targetSeverity = currentBatteryState.lowBatterySeverity
         val severityRate = if (batteryCharging) 10f else 4.5f
         lowBatterySeverity += (targetSeverity - lowBatterySeverity) * (1f - exp(-severityRate * elapsed))
-        if (kotlin.math.abs(targetSeverity - lowBatterySeverity) < 0.002f) {
+        if (abs(targetSeverity - lowBatterySeverity) < 0.002f) {
             lowBatterySeverity = targetSeverity
         }
 
@@ -1154,10 +1232,10 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (sparkList.size >= MAX_SURGE_SPARKS) {
             sparkList.removeAt(0)
         }
-        val angle = random.nextFloat() * (2f * kotlin.math.PI.toFloat())
+        val angle = random.nextFloat() * (2f * PI.toFloat())
         val startRadius = 1.45f + random.nextFloat() * 1.95f
-        val spawnX = kotlin.math.cos(angle) * startRadius
-        val spawnY = kotlin.math.sin(angle) * startRadius
+        val spawnX = cos(angle) * startRadius
+        val spawnY = sin(angle) * startRadius
         val speed = if (burst) {
             3.8f + random.nextFloat() * 5.4f
         } else {
@@ -1168,8 +1246,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             SurgeSpark(
                 x = spawnX,
                 y = spawnY,
-                vx = kotlin.math.cos(jitterAngle) * speed,
-                vy = kotlin.math.sin(jitterAngle) * speed,
+                vx = cos(jitterAngle) * speed,
+                vy = sin(jitterAngle) * speed,
                 size = if (burst) 0.065f + random.nextFloat() * 0.095f else 0.045f + random.nextFloat() * 0.055f,
                 rotation = random.nextFloat() * 360f,
                 vRot = (random.nextFloat() * 2f - 1f) * 420f,
@@ -1183,19 +1261,19 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (sparkList.size >= MAX_SURGE_SPARKS) {
             sparkList.removeAt(0)
         }
-        val angle = random.nextFloat() * (2f * kotlin.math.PI.toFloat())
+        val angle = random.nextFloat() * (2f * PI.toFloat())
         val startRadius = 1.25f + random.nextFloat() * 1.85f
-        val spawnX = kotlin.math.cos(angle) * startRadius
-        val spawnY = kotlin.math.sin(angle) * startRadius
+        val spawnX = cos(angle) * startRadius
+        val spawnY = sin(angle) * startRadius
         // Orbital tangential swirl combined with outward burst for a dynamo/Tesla coil discharge feel
-        val tangentialAngle = angle + (kotlin.math.PI.toFloat() * 0.36f) + (random.nextFloat() * 2f - 1f) * 0.28f
+        val tangentialAngle = angle + (PI.toFloat() * 0.36f) + (random.nextFloat() * 2f - 1f) * 0.28f
         val speed = 2.8f + intensity * 4.8f + random.nextFloat() * 2.4f
         sparkList.add(
             SurgeSpark(
                 x = spawnX,
                 y = spawnY,
-                vx = kotlin.math.cos(tangentialAngle) * speed,
-                vy = kotlin.math.sin(tangentialAngle) * speed,
+                vx = cos(tangentialAngle) * speed,
+                vy = sin(tangentialAngle) * speed,
                 size = 0.06f + random.nextFloat() * 0.085f,
                 rotation = random.nextFloat() * 360f,
                 vRot = (random.nextFloat() * 2f - 1f) * 640f,
@@ -1290,22 +1368,43 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     }
 
     private fun createShellEdgeArc(sx: Float, sy: Float, burst: Float): SurgeArc {
-        val onWing = random.nextBoolean()
-        val (ax, ay, bx, by) = if (onWing) {
-            if (random.nextBoolean()) {
-                arrayOf(sx * 1.84f, sy * 1.98f, sx * 3.80f, sy * 0.39f)
-            } else {
-                arrayOf(sx * 1.02f, sy * 1.04f, sx * 1.84f, sy * 1.98f)
+        val (x1, y1, x2, y2) = if (activeShellStyle == GhostShellStyle.SPHERE) {
+            val quadrantAngle = when {
+                sx > 0f && sy < 0f -> -45f
+                sx > 0f && sy > 0f -> 45f
+                sx < 0f && sy > 0f -> 135f
+                else -> 225f
             }
+            val a1 = Math.toRadians((quadrantAngle - 28f + random.nextFloat() * 24f).toDouble())
+            val a2 = Math.toRadians((quadrantAngle + 6f + random.nextFloat() * 24f).toDouble())
+            val r1 = if (random.nextBoolean()) 2.95f else 1.58f
+            val r2 = if (random.nextBoolean()) 2.98f else 2.25f
+            arrayOf(
+                (cos(a1) * r1).toFloat(),
+                (sin(a1) * r1).toFloat(),
+                (cos(a2) * r2).toFloat(),
+                (sin(a2) * r2).toFloat(),
+            )
         } else {
-            arrayOf(sx * 0.43f, sy * 3.65f, sx * 1.84f, sy * 1.98f)
+            val onWing = random.nextBoolean()
+            val (ax, ay, bx, by) = if (onWing) {
+                if (random.nextBoolean()) {
+                    arrayOf(sx * 1.84f, sy * 1.98f, sx * 3.80f, sy * 0.39f)
+                } else {
+                    arrayOf(sx * 1.02f, sy * 1.04f, sx * 1.84f, sy * 1.98f)
+                }
+            } else {
+                arrayOf(sx * 0.43f, sy * 3.65f, sx * 1.84f, sy * 1.98f)
+            }
+            val t1 = random.nextFloat() * 0.65f
+            val t2 = (t1 + 0.22f + random.nextFloat() * 0.35f).coerceAtMost(1f)
+            arrayOf(
+                ax + (bx - ax) * t1,
+                ay + (by - ay) * t1,
+                ax + (bx - ax) * t2 + sx * (random.nextFloat() - 0.3f) * 0.22f,
+                ay + (by - ay) * t2 + sy * (random.nextFloat() - 0.3f) * 0.22f,
+            )
         }
-        val t1 = random.nextFloat() * 0.65f
-        val t2 = (t1 + 0.22f + random.nextFloat() * 0.35f).coerceAtMost(1f)
-        val x1 = ax + (bx - ax) * t1
-        val y1 = ay + (by - ay) * t1
-        val x2 = ax + (bx - ax) * t2 + sx * (random.nextFloat() - 0.3f) * 0.22f
-        val y2 = ay + (by - ay) * t2 + sy * (random.nextFloat() - 0.3f) * 0.22f
         val duration = 0.12f + random.nextFloat() * 0.16f
         return SurgeArc(
             x1 = x1,
@@ -1325,12 +1424,23 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     }
 
     private fun createOutwardSpikeArc(sx: Float, sy: Float, burst: Float): SurgeArc {
-        val anchorRoll = random.nextInt(4)
-        val (ox, oy, baseAngleDeg) = when (anchorRoll) {
-            0 -> Triple(sx * 0.38f, sy * 3.62f, if (sy < 0f) -90f + sx * 22f else 90f - sx * 22f)
-            1 -> Triple(sx * 1.82f, sy * 1.96f, kotlin.math.atan2(sy.toDouble(), sx.toDouble()).toFloat() * (180f / kotlin.math.PI.toFloat()))
-            2 -> Triple(sx * 3.78f, sy * 0.30f, if (sx > 0f) sy * 14f else 180f - sy * 14f)
-            else -> Triple(sx * 2.75f, sy * 1.22f, kotlin.math.atan2((sy * 0.7f).toDouble(), sx.toDouble()).toFloat() * (180f / kotlin.math.PI.toFloat()))
+        val (ox, oy, baseAngleDeg) = if (activeShellStyle == GhostShellStyle.SPHERE) {
+            val anchorDeg = when (random.nextInt(4)) {
+                0 -> if (sy < 0f) -90f + sx * 14f else 90f - sx * 14f
+                1 -> atan2(sy.toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat())
+                2 -> atan2((sy * 0.6f).toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat())
+                else -> atan2(sy.toDouble(), (sx * 0.6f).toDouble()).toFloat() * (180f / PI.toFloat())
+            }
+            val anchorRad = Math.toRadians(anchorDeg.toDouble())
+            Triple((cos(anchorRad) * 3.0f).toFloat(), (sin(anchorRad) * 3.0f).toFloat(), anchorDeg)
+        } else {
+            val anchorRoll = random.nextInt(4)
+            when (anchorRoll) {
+                0 -> Triple(sx * 0.38f, sy * 3.62f, if (sy < 0f) -90f + sx * 22f else 90f - sx * 22f)
+                1 -> Triple(sx * 1.82f, sy * 1.96f, atan2(sy.toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat()))
+                2 -> Triple(sx * 3.78f, sy * 0.30f, if (sx > 0f) sy * 14f else 180f - sy * 14f)
+                else -> Triple(sx * 2.75f, sy * 1.22f, atan2((sy * 0.7f).toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat()))
+            }
         }
         val angleRad = Math.toRadians((baseAngleDeg + (random.nextFloat() * 2f - 1f) * 34f).toDouble())
         val len = if (burst > 0.14f) {
@@ -1342,8 +1452,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         return SurgeArc(
             x1 = ox,
             y1 = oy,
-            x2 = ox + (kotlin.math.cos(angleRad) * len).toFloat(),
-            y2 = oy + (kotlin.math.sin(angleRad) * len).toFloat(),
+            x2 = ox + (cos(angleRad) * len).toFloat(),
+            y2 = oy + (sin(angleRad) * len).toFloat(),
             jitter = if (burst > 0.14f) 0.22f + 0.28f * burst else 0.11f + random.nextFloat() * 0.08f,
             segments = if (burst > 0.14f) 4 + random.nextInt(2) else 2 + random.nextInt(2),
             alpha = 0f,
@@ -1360,14 +1470,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (sparkList.size >= MAX_SURGE_SPARKS) {
             sparkList.removeAt(0)
         }
-        val angle = kotlin.math.atan2(cy.toDouble(), cx.toDouble()).toFloat() + (random.nextFloat() * 2f - 1f) * 0.9f
+        val angle = atan2(cy.toDouble(), cx.toDouble()).toFloat() + (random.nextFloat() * 2f - 1f) * 0.9f
         val speed = if (burst) 2.6f + random.nextFloat() * 3.8f else 0.6f + random.nextFloat() * 1.2f
         sparkList.add(
             SurgeSpark(
                 x = cx + (random.nextFloat() * 2f - 1f) * 0.25f,
                 y = cy + (random.nextFloat() * 2f - 1f) * 0.25f,
-                vx = kotlin.math.cos(angle) * speed,
-                vy = kotlin.math.sin(angle) * speed,
+                vx = cos(angle) * speed,
+                vy = sin(angle) * speed,
                 size = if (burst) 0.055f + random.nextFloat() * 0.075f else 0.032f + random.nextFloat() * 0.038f,
                 rotation = random.nextFloat() * 360f,
                 vRot = (random.nextFloat() * 2f - 1f) * 420f,
@@ -1391,7 +1501,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                 val envelope = when {
                     p < 0.14f -> p / 0.14f
                     p < 0.38f -> 1f
-                    p < 0.52f -> 0.55f + 0.45f * kotlin.math.abs(kotlin.math.sin((p - 0.38f) * 22f))
+                    p < 0.52f -> 0.55f + 0.45f * abs(sin((p - 0.38f) * 22f))
                     else -> ((1f - p) / 0.48f).coerceIn(0f, 1f)
                 }
                 iterator.set(
@@ -1408,18 +1518,18 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (moteList.size >= MAX_COSMIC_MOTES) {
             moteList.removeAt(0)
         }
-        val angle = random.nextFloat() * (2f * kotlin.math.PI.toFloat())
+        val angle = random.nextFloat() * (2f * PI.toFloat())
         val startRadius = 1.25f + random.nextFloat() * 2.25f
-        val spawnX = kotlin.math.cos(angle) * startRadius
-        val spawnY = kotlin.math.sin(angle) * startRadius
+        val spawnX = cos(angle) * startRadius
+        val spawnY = sin(angle) * startRadius
         val speed = if (burst) 1.4f + random.nextFloat() * 2.5f else 0.28f + random.nextFloat() * 0.55f
         val driftAngle = angle + (random.nextFloat() * 2f - 1f) * 0.65f
         moteList.add(
             CosmicMote(
                 x = spawnX,
                 y = spawnY,
-                vx = kotlin.math.cos(driftAngle) * speed,
-                vy = kotlin.math.sin(driftAngle) * speed - (if (burst) 0.15f else 0.25f),
+                vx = cos(driftAngle) * speed,
+                vy = sin(driftAngle) * speed - (if (burst) 0.15f else 0.25f),
                 size = if (burst) 0.045f + random.nextFloat() * 0.075f else 0.028f + random.nextFloat() * 0.045f,
                 alpha = if (burst) 0.85f + random.nextFloat() * 0.15f else 0.55f + random.nextFloat() * 0.35f,
                 twinkleOffset = random.nextFloat() * 6.283f,
@@ -1460,10 +1570,10 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (floraList.size >= MAX_FLORA_PARTICLES) {
             floraList.removeAt(0)
         }
-        val angle = random.nextFloat() * (2f * kotlin.math.PI.toFloat())
+        val angle = random.nextFloat() * (2f * PI.toFloat())
         val startRadius = 1.15f + random.nextFloat() * 2.35f
-        val spawnX = kotlin.math.cos(angle) * startRadius
-        val spawnY = kotlin.math.sin(angle) * startRadius
+        val spawnX = cos(angle) * startRadius
+        val spawnY = sin(angle) * startRadius
         val isPetal = if (burst) {
             random.nextFloat() < 0.72f
         } else {
@@ -1475,8 +1585,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             FloraParticle(
                 x = spawnX,
                 y = spawnY,
-                vx = kotlin.math.cos(driftAngle) * speed,
-                vy = kotlin.math.sin(driftAngle) * speed + (if (isPetal) 0.28f else -0.18f),
+                vx = cos(driftAngle) * speed,
+                vy = sin(driftAngle) * speed + (if (isPetal) 0.28f else -0.18f),
                 size = if (isPetal) {
                     (if (burst) 0.085f else 0.065f) + random.nextFloat() * 0.065f
                 } else {
@@ -1502,7 +1612,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             val fadeRate = if (isPetal) FLORA_PETAL_FADE_RATE else FLORA_POLLEN_FADE_RATE
             val nextAlpha = particle.alpha - fadeRate * elapsed
             val nextFlutter = particle.flutterPhase + elapsed * (if (isPetal) 5.4f else 3.2f)
-            val breeze = kotlin.math.sin(nextFlutter) * (if (isPetal) 0.75f else 0.25f)
+            val breeze = sin(nextFlutter) * (if (isPetal) 0.75f else 0.25f)
             val nextVx = particle.vx * drag
             val nextVy = particle.vy * drag + (if (isPetal) FLORA_PETAL_DRIFT_GRAVITY else -0.08f) * elapsed
             val nextX = particle.x + (nextVx + breeze) * elapsed
@@ -1538,27 +1648,64 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         }
         val x: Float
         val y: Float
-        when (zone) {
-            ScorchZone.TOP_PLATE -> {
-                val u = random.nextFloat() * 2f - 1f
-                x = u * 1.15f
-                y = -(1.42f + random.nextFloat() * 1.75f * (1f - kotlin.math.abs(u) * 0.45f))
+        if (activeShellStyle == GhostShellStyle.SPHERE) {
+            when (zone) {
+                ScorchZone.TOP_PLATE -> {
+                    val ang = Math.toRadians((-90f + (random.nextFloat() * 2f - 1f) * 14f).toDouble())
+                    val r = 1.45f + random.nextFloat() * 1.45f
+                    x = (cos(ang) * r).toFloat()
+                    y = (sin(ang) * r).toFloat()
+                }
+                ScorchZone.BOTTOM_PLATE -> {
+                    val ang = Math.toRadians((90f + (random.nextFloat() * 2f - 1f) * 14f).toDouble())
+                    val r = 1.45f + random.nextFloat() * 1.45f
+                    x = (cos(ang) * r).toFloat()
+                    y = (sin(ang) * r).toFloat()
+                }
+                ScorchZone.RIGHT_WING -> {
+                    val base = if (random.nextBoolean()) -45f else 45f
+                    val ang = Math.toRadians((base + (random.nextFloat() * 2f - 1f) * 28f).toDouble())
+                    val r = 1.72f + random.nextFloat() * 1.15f
+                    x = (cos(ang) * r).toFloat()
+                    y = (sin(ang) * r).toFloat()
+                }
+                ScorchZone.LEFT_WING -> {
+                    val base = if (random.nextBoolean()) 135f else 225f
+                    val ang = Math.toRadians((base + (random.nextFloat() * 2f - 1f) * 28f).toDouble())
+                    val r = 1.72f + random.nextFloat() * 1.15f
+                    x = (cos(ang) * r).toFloat()
+                    y = (sin(ang) * r).toFloat()
+                }
+                ScorchZone.CORE -> {
+                    val ang = random.nextFloat() * 6.283f
+                    val r = 1.24f + random.nextFloat() * 0.25f
+                    x = cos(ang) * r
+                    y = sin(ang) * r
+                }
             }
-            ScorchZone.BOTTOM_PLATE -> {
-                val u = random.nextFloat() * 2f - 1f
-                x = u * 1.15f
-                y = 1.42f + random.nextFloat() * 1.75f * (1f - kotlin.math.abs(u) * 0.45f)
-            }
-            ScorchZone.LEFT_WING, ScorchZone.RIGHT_WING -> {
-                val isUpper = random.nextBoolean()
-                x = 1.45f + random.nextFloat() * 1.85f
-                y = (if (isUpper) -1f else 1f) * (0.36f + random.nextFloat() * 0.95f * (1f - (x - 1.45f) / 2.6f))
-            }
-            ScorchZone.CORE -> {
-                val ang = random.nextFloat() * 6.283f
-                val r = 1.24f + random.nextFloat() * 0.25f
-                x = kotlin.math.cos(ang) * r
-                y = kotlin.math.sin(ang) * r
+        } else {
+            when (zone) {
+                ScorchZone.TOP_PLATE -> {
+                    val u = random.nextFloat() * 2f - 1f
+                    x = u * 1.15f
+                    y = -(1.42f + random.nextFloat() * 1.75f * (1f - abs(u) * 0.45f))
+                }
+                ScorchZone.BOTTOM_PLATE -> {
+                    val u = random.nextFloat() * 2f - 1f
+                    x = u * 1.15f
+                    y = 1.42f + random.nextFloat() * 1.75f * (1f - abs(u) * 0.45f)
+                }
+                ScorchZone.LEFT_WING, ScorchZone.RIGHT_WING -> {
+                    val isUpper = random.nextBoolean()
+                    x = 1.45f + random.nextFloat() * 1.85f
+                    y = (if (isUpper) -1f else 1f) * (0.36f + random.nextFloat() * 0.95f * (1f - (x - 1.45f) / 2.6f))
+                }
+                ScorchZone.CORE -> {
+                    val ang = random.nextFloat() * 6.283f
+                    val r = 1.24f + random.nextFloat() * 0.25f
+                    x = cos(ang) * r
+                    y = sin(ang) * r
+                }
             }
         }
         scorchList.add(
@@ -1613,10 +1760,44 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (solarList.size >= MAX_SOLAR_PARTICLES) {
             solarList.removeAt(0)
         }
+        if (activeShellStyle == GhostShellStyle.SPHERE) {
+            val sphereMotion = SphereShellMotion.at(
+                phase = shellPhase,
+                flare = flare,
+                shimmer = phase,
+                chargingSurgeFlare = chargingSurgeFlare,
+                buildup = maxOf(rustLevel, frostLevel),
+            )
+            val openFactor = ((sphereMotion.sideHalfGapDeg - 1.4f) / 9.5f).coerceIn(0.25f, 1.35f)
+            val side = if (random.nextBoolean()) 1f else -1f
+            val ySpread = (random.nextFloat() * 2f - 1f) * (0.16f + sphereMotion.sideHalfGapDeg * 0.032f)
+            val spawnX = side * (2.15f + sphereMotion.quadrantExpand * 0.72f)
+            val outSpeed = (if (burst) 2.25f + random.nextFloat() * 1.95f else 1.15f + random.nextFloat() * 1.05f) *
+                (0.75f + 0.35f * openFactor)
+            val vx = side * outSpeed
+            val vy = -0.25f - random.nextFloat() * (if (burst) 0.85f else 0.55f) + ySpread * 0.4f
+            val angleDeg = atan2(vy.toDouble(), vx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
+            solarList.add(
+                SolarParticle(
+                    x = spawnX,
+                    y = ySpread,
+                    vx = vx,
+                    vy = vy,
+                    size = ((if (burst) 0.78f else 0.56f) + random.nextFloat() * 0.34f) * (0.72f + 0.38f * openFactor),
+                    angleDeg = angleDeg,
+                    alpha = if (burst) 0.94f else 0.78f + random.nextFloat() * 0.18f,
+                    age = 0f,
+                    duration = if (burst) 0.52f + random.nextFloat() * 0.38f else 0.48f + random.nextFloat() * 0.40f,
+                    kind = SolarParticleKind.TOP_PLUME,
+                    seed = random.nextInt(),
+                )
+            )
+            return
+        }
         // Focus plumes off the top crown/apex like Hearthfire, with slight random lateral wander
         val signedU = random.nextFloat() * 2f - 1f
-        val xSpread = signedU * kotlin.math.abs(signedU) * 1.10f
-        val topContourY = -3.15f + kotlin.math.abs(xSpread) * 0.72f + (random.nextFloat() - 0.5f) * 0.22f
+        val xSpread = signedU * abs(signedU) * 1.10f
+        val topContourY = -3.15f + abs(xSpread) * 0.72f + (random.nextFloat() - 0.5f) * 0.22f
         val vx = 0.22f + xSpread * 0.14f + (random.nextFloat() * 2f - 1f) * 0.32f
         val vy = -(if (burst) 1.95f + random.nextFloat() * 1.85f else 1.05f + random.nextFloat() * 1.05f)
         val tiltDeg = 8f + xSpread * 6f + (random.nextFloat() * 2f - 1f) * 9f
@@ -1641,28 +1822,45 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (solarList.size >= MAX_SOLAR_PARTICLES) {
             solarList.removeAt(0)
         }
-        val isFlame = random.nextFloat() < (if (burst) 0.20f else 0.12f)
+        val isFlame = random.nextFloat() < (if (burst) 0.24f else 0.14f)
         val spawnX: Float
         val spawnY: Float
         val vx: Float
         val vy: Float
-        if (isFlame) {
+        if (activeShellStyle == GhostShellStyle.SPHERE) {
+            val side = if (random.nextBoolean()) 1f else -1f
+            if (isFlame) {
+                spawnX = side * (2.25f + random.nextFloat() * 0.55f)
+                spawnY = (random.nextFloat() * 2f - 1f) * 0.42f
+                val outSpeed = if (burst) 2.2f + random.nextFloat() * 2.2f else 1.25f + random.nextFloat() * 1.25f
+                vx = side * outSpeed
+                vy = -0.25f - random.nextFloat() * 0.75f + spawnY * 0.45f
+            } else {
+                val sideAngle = (if (side > 0f) 0f else PI.toFloat()) + (random.nextFloat() * 2f - 1f) * 0.55f
+                val startRadius = 2.05f + random.nextFloat() * 1.05f
+                spawnX = cos(sideAngle) * startRadius
+                spawnY = sin(sideAngle) * startRadius
+                val speed = if (burst) 2.2f + random.nextFloat() * 3.1f else 0.95f + random.nextFloat() * 1.65f
+                vx = cos(sideAngle) * speed + side * 0.35f
+                vy = sin(sideAngle) * speed - 0.65f
+            }
+        } else if (isFlame) {
             // Subtle rising wispy heat streaks near upper/lower crown
             spawnX = (random.nextFloat() * 2f - 1f) * 1.25f
-            spawnY = -3.10f + kotlin.math.abs(spawnX) * 0.75f + random.nextFloat() * 0.95f
+            spawnY = -3.10f + abs(spawnX) * 0.75f + random.nextFloat() * 0.95f
             vx = 0.25f + spawnX * 0.18f + (random.nextFloat() * 2f - 1f) * 0.45f
             vy = -(if (burst) 1.75f + random.nextFloat() * 1.85f else 1.05f + random.nextFloat() * 1.15f)
         } else {
-            val angle = random.nextFloat() * (2f * kotlin.math.PI.toFloat())
+            val angle = random.nextFloat() * (2f * PI.toFloat())
             val startRadius = 1.25f + random.nextFloat() * 2.45f
-            spawnX = kotlin.math.cos(angle) * startRadius
-            spawnY = kotlin.math.sin(angle) * startRadius - 0.25f
+            spawnX = cos(angle) * startRadius
+            spawnY = sin(angle) * startRadius - 0.25f
             val speed = if (burst) 2.0f + random.nextFloat() * 3.1f else 0.75f + random.nextFloat() * 1.45f
             val outAngle = angle + (random.nextFloat() * 2f - 1f) * 0.45f
-            vx = kotlin.math.cos(outAngle) * speed + 0.15f
-            vy = kotlin.math.sin(outAngle) * speed - 1.10f
+            vx = cos(outAngle) * speed + 0.15f
+            vy = sin(outAngle) * speed - 1.10f
         }
-        val flameAngleDeg = kotlin.math.atan2(vy.toDouble(), vx.toDouble()).toFloat() * (180f / kotlin.math.PI.toFloat()) + 90f
+        val flameAngleDeg = atan2(vy.toDouble(), vx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
         solarList.add(
             SolarParticle(
                 x = spawnX,
@@ -1694,11 +1892,18 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         val vx: Float
         val vy: Float
         when {
+            activeShellStyle == GhostShellStyle.SPHERE && roll < 0.74f -> {
+                val side = if (random.nextBoolean()) 1f else -1f
+                spawnX = side * (2.65f + random.nextFloat() * 0.65f)
+                spawnY = (random.nextFloat() * 2f - 1f) * 0.45f
+                vx = side * (0.95f + random.nextFloat() * (if (burst) 1.55f else 0.85f))
+                vy = -(if (burst) 1.35f + random.nextFloat() * 1.25f else 0.65f + random.nextFloat() * 0.85f)
+            }
             // Mostly billowing upward from the top crown fire & shoulders
             roll < 0.68f -> {
                 val u = random.nextFloat() * 2f - 1f
                 spawnX = u * 1.45f
-                spawnY = -3.25f + kotlin.math.abs(u) * 0.72f - random.nextFloat() * 0.55f
+                spawnY = -3.25f + abs(u) * 0.72f - random.nextFloat() * 0.55f
                 vx = 0.32f + u * 0.22f + (random.nextFloat() * 2f - 1f) * (if (burst) 0.75f else 0.35f)
                 vy = -(if (burst) 1.65f + random.nextFloat() * 1.55f else 0.95f + random.nextFloat() * 0.95f)
             }
@@ -1752,9 +1957,9 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                 val isPlume = particle.kind == SolarParticleKind.TOP_PLUME
                 val isSmoke = particle.kind == SolarParticleKind.SMOKE
                 val nextVx = if (isSmoke) {
-                    particle.vx * smokeDrag + kotlin.math.sin(nextAge * 4.2f + particle.seed) * 0.42f * elapsed
+                    particle.vx * smokeDrag + sin(nextAge * 4.2f + particle.seed) * 0.42f * elapsed
                 } else {
-                    particle.vx * drag + (if (isEmber) kotlin.math.sin(nextAge * 9f + particle.seed) * 0.35f * elapsed else 0f)
+                    particle.vx * drag + (if (isEmber) sin(nextAge * 9f + particle.seed) * 0.35f * elapsed else 0f)
                 }
                 val nextVy = if (isSmoke) {
                     particle.vy * smokeDrag - 0.52f * elapsed
@@ -1770,14 +1975,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                     else -> 1f - (p - 0.18f) / 0.82f
                 }.coerceIn(0f, 1f)
                 val flicker = if (isPlume) {
-                    0.72f + 0.28f * kotlin.math.sin(nextAge * 26f + particle.seed)
+                    0.72f + 0.28f * sin(nextAge * 26f + particle.seed)
                 } else {
                     1f
                 }
                 val nextAngle = when {
                     isSmoke -> (particle.angleDeg + (if (particle.seed % 2 == 0) 24f else -24f) * elapsed) % 360f
-                    isPlume -> particle.angleDeg + kotlin.math.sin(nextAge * 14f + particle.seed) * 18f * elapsed
-                    else -> kotlin.math.atan2(nextVy.toDouble(), nextVx.toDouble()).toFloat() * (180f / kotlin.math.PI.toFloat()) + 90f
+                    isPlume -> particle.angleDeg + sin(nextAge * 14f + particle.seed) * 18f * elapsed
+                    else -> atan2(nextVy.toDouble(), nextVx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
                 }
                 iterator.set(
                     particle.copy(
@@ -1796,7 +2001,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
 
     private fun smoothLerp(start: Float, end: Float, fraction: Float): Float {
         val t = fraction.coerceIn(0f, 1f)
-        val ease = 0.5f - 0.5f * kotlin.math.cos(t * kotlin.math.PI).toFloat()
+        val ease = 0.5f - 0.5f * cos(t * PI).toFloat()
         return start + (end - start) * ease
     }
 
@@ -1850,6 +2055,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         const val MIST_FADE_RATE = 0.42f
         const val FLARE_ATTACK_RATE = 8.5f
         const val FLARE_DECAY_RATE = 2.4f
+        const val FLASHLIGHT_ATTACK_RATE = 7.5f
+        const val FLASHLIGHT_DECAY_RATE = 3.2f
         const val SPIN_ACTIVATION_THRESHOLD = 0.12f
         const val BASE_GYRO_SPIN_DEG_PER_SEC = 60f
         const val MAX_EXTRA_GYRO_SPIN_DEG_PER_SEC = 1_020f

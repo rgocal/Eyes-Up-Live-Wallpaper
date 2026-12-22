@@ -6,6 +6,8 @@ import android.graphics.Paint
 import android.graphics.PointF
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.gocalsd.eyesUpLive.retina.GhostEye
+import com.gocalsd.eyesUpLive.shell.ClassicGhostShell
 
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,7 +30,7 @@ class ExampleInstrumentedTest {
         val shell = ClassicGhostShell()
         val eye = GhostEye()
 
-        for ((restPhase, peakPhase, sampleY) in listOf(
+        for ([restPhase, peakPhase, sampleY] in listOf(
             Triple(0.375f, 0.11f, 88), Triple(0.12f, 0.59f, 328)
         )) {
             bitmap.eraseColor(android.graphics.Color.TRANSPARENT)

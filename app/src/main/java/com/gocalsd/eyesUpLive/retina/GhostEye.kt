@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.retina
 
 import android.graphics.Canvas
 import android.graphics.Color
@@ -8,11 +8,39 @@ import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import com.gocalsd.eyesUpLive.listeners.BatteryState
+import com.gocalsd.eyesUpLive.settings.EyeEffect
+import com.gocalsd.eyesUpLive.settings.GhostSettings
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.sin
 
-/** Draws the lens independently of the surrounding shell. Gaze is expressed in lens radii. */
+/**
+ * Renders the central Ghost lens, optical effects, retina, and blink shutter inside a normalized
+ * coordinate space (`1f == lens radius`), independent of the surrounding shell style.
+ *
+ * ### Render Layering inside [draw]
+ * 1. **Reactive Auras & Optics**: Renders optional flashlight bloom ([drawFlashlightEyeBloom]),
+ *    thermal heat aura ([drawThermalEyeAura]), and low-battery glitch aura
+ *    ([drawLowBatteryEyeEffect]) around the housing.
+ * 2. **Recessed Cavity & [EyeEffect]**: Clips to the circular lens cavity and draws the dark iris
+ *    depth gradient, optional charging charge ring ([drawChargingIndicator]), and active [EyeEffect]
+ *    (`FOG`, `ELECTRICAL_FOG`, `MESH_CORE`, or `ELECTRICAL_FIELD`).
+ * 3. **Gaze-Translated Retina & Specular**: Draws the luminous diamond/split Ghost retina
+ *    ([drawRetinaGhost]) modulated by `focusScale`, `retinaStretch`, thermal distortion
+ *    ([drawRetinaThermalStress]), glitch tear overlays ([drawRetinaGlitchOverlay]), and
+ *    [drawFlashlightLensEmitter] / [drawFlashlightForwardBeam] when the device torch is active.
+ * 4. **Iris Shutter & Bezel**: Closes top/bottom eyelid shutters according to `blink` and frames
+ *    the outer dark metallic rim.
+ *
+ * ### Inter-Class Communication
+ * - Invoked as pass 2 (between [com.gocalsd.eyesUpLive.shell.GhostShell.draw] and
+ *   [com.gocalsd.eyesUpLive.shell.GhostShell.drawForeground]) by
+ *   [com.gocalsd.eyesUpLive.MainActivity] (`GhostEyePreview`) and
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService].
+ * - Consumes simulation telemetry computed by [EyeMotion] and visual presets from [GhostSettings].
+ */
 class GhostEye {
     private val clipPath = Path()
     private val glyphPath = Path()
@@ -40,6 +68,7 @@ class GhostEye {
         thermalStress: Float = 0f,
         thermalJitterX: Float = 0f,
         thermalJitterY: Float = 0f,
+        flashlightLevel: Float = 0f,
     ) {
         if (radius <= 0f) return
 
@@ -48,6 +77,7 @@ class GhostEye {
         val clampedFlicker = if (batteryCharging) 1f else eyeFlicker.coerceIn(0.02f, 1f)
         val clampedGlitch = if (batteryCharging) 0f else glitchIntensity.coerceIn(0f, 1f)
         val clampedThermalStress = thermalStress.coerceIn(0f, 1f)
+        val clampedFlashlight = flashlightLevel.coerceIn(0f, 1f)
         val stressTintColor = blendColor(THERMAL_STRESS_WARM, THERMAL_STRESS_HOT, clampedThermalStress)
         val baseEyeColor = if (batteryCharging) {
             BatteryState.CHARGING_EYE_COLOR
@@ -56,10 +86,15 @@ class GhostEye {
         } else {
             eyeColor
         }
-        val activeEyeColor = if (!batteryCharging && clampedThermalStress > 0.06f) {
+        val thermalOrBaseColor = if (!batteryCharging && clampedThermalStress > 0.06f) {
             blendColor(baseEyeColor, stressTintColor, (clampedThermalStress * 0.42f).coerceIn(0f, 0.42f))
         } else {
             baseEyeColor
+        }
+        val activeEyeColor = if (clampedFlashlight > 0.01f) {
+            blendColor(thermalOrBaseColor, FLASHLIGHT_BEAM_WHITE, (clampedFlashlight * 0.78f).coerceIn(0f, 0.78f))
+        } else {
+            thermalOrBaseColor
         }
 
         canvas.save()
@@ -69,6 +104,9 @@ class GhostEye {
             paint.shader = null
             paint.style = Paint.Style.FILL
             paint.color = Color.WHITE
+            if (clampedFlashlight > 0.01f) {
+                drawFlashlightEyeBloom(canvas, paint, thermalOrBaseColor, clampedFlashlight, clampedFlicker, blink.coerceIn(0f, 1f))
+            }
             if (clampedThermalStress > 0.22f) {
                 drawThermalEyeAura(canvas, paint, phase, clampedThermalStress, clampedFlicker)
             }
@@ -142,8 +180,8 @@ class GhostEye {
             canvas.drawCircle(0f, 0f, 0.78f, paint)
             paint.shader = null
 
-            val clampedFocus = focusScale.coerceIn(0.65f, 1.35f)
-            val clampedFlare = eyeFlare.coerceIn(0f, 1f)
+            val clampedFocus = (focusScale + clampedFlashlight * 0.16f).coerceIn(0.65f, 1.38f)
+            val clampedFlare = maxOf(eyeFlare.coerceIn(0f, 1f), clampedFlashlight * 0.92f)
             val clampedStretch = retinaStretch.coerceIn(0f, 1f)
             val clampedVitality = vitality.coerceIn(0.35f, 1f)
             val effectiveBrightness = (clampedVitality * clampedFlicker).coerceIn(0.02f, 1f)
@@ -285,6 +323,9 @@ class GhostEye {
             if (clampedThermalStress > 0.06f) {
                 drawRetinaThermalStress(canvas, paint, clampedThermalStress, clampedFlicker, phase)
             }
+            if (clampedFlashlight > 0.01f) {
+                drawFlashlightLensEmitter(canvas, paint, thermalOrBaseColor, clampedFlashlight, clampedFlicker)
+            }
             canvas.restore()
 
             // Horizontal tear slices & dead-signal scanlines inside the lens during low-battery glitches
@@ -344,6 +385,19 @@ class GhostEye {
                     paint.color = 0xff536c79.toInt()
                     canvas.drawCircle(0f, 0f, aperture, paint)
                 }
+            }
+            if (clampedFlashlight > 0.01f && closure < 0.96f) {
+                drawFlashlightForwardBeam(
+                    canvas = canvas,
+                    paint = paint,
+                    gazeX = gaze.x + glitchOffsetX + thermalJitterX,
+                    gazeY = gaze.y + glitchOffsetY + thermalJitterY,
+                    tintColor = thermalOrBaseColor,
+                    flashlightLevel = clampedFlashlight,
+                    eyeFlicker = clampedFlicker,
+                    apertureFactor = 1f - closure,
+                    phase = phase,
+                )
             }
         } finally {
             paint.shader = null
@@ -1104,14 +1158,147 @@ class GhostEye {
         paint.strokeJoin = prevJoin
     }
 
+    private fun drawFlashlightEyeBloom(
+        canvas: Canvas,
+        paint: Paint,
+        tintColor: Int,
+        flashlightLevel: Float,
+        eyeFlicker: Float,
+        closure: Float,
+    ) {
+        val strength = (flashlightLevel * eyeFlicker * (1f - closure * 0.72f)).coerceIn(0f, 1f)
+        if (strength <= 0.01f) return
+        val bloomRadius = 2.15f + flashlightLevel * 0.75f
+        val innerColor = blendColor(tintColor, FLASHLIGHT_BEAM_WHITE, 0.85f)
+        val midColor = blendColor(tintColor, FLASHLIGHT_BEAM_WHITE, 0.45f)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.shader = RadialGradient(
+            0f, 0f, bloomRadius,
+            intArrayOf(
+                withAlpha(innerColor, (150f * strength).toInt().coerceIn(0, 220)),
+                withAlpha(midColor, (72f * strength).toInt().coerceIn(0, 140)),
+                withAlpha(tintColor, 0),
+            ),
+            floatArrayOf(0.28f, 0.62f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(0f, 0f, bloomRadius, paint)
+        paint.shader = null
+    }
+
+    private fun drawFlashlightLensEmitter(
+        canvas: Canvas,
+        paint: Paint,
+        tintColor: Int,
+        flashlightLevel: Float,
+        eyeFlicker: Float,
+    ) {
+        val strength = (flashlightLevel * eyeFlicker).coerceIn(0f, 1f)
+        if (strength <= 0.01f) return
+
+        // High-output white-hot LED diode emitter bloom inside the lens
+        val hotspotRadius = 0.30f + flashlightLevel * 0.16f
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.shader = RadialGradient(
+            0f, 0f, hotspotRadius,
+            intArrayOf(
+                withAlpha(Color.WHITE, (245f * strength).toInt().coerceIn(0, 255)),
+                withAlpha(FLASHLIGHT_BEAM_WHITE, (190f * strength).toInt().coerceIn(0, 240)),
+                withAlpha(tintColor, (65f * strength).toInt().coerceIn(0, 130)),
+                withAlpha(tintColor, 0),
+            ),
+            floatArrayOf(0f, 0.38f, 0.76f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(0f, 0f, hotspotRadius, paint)
+        paint.shader = null
+
+        // Reflector bowl rim highlight inside the retina aperture
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.022f + 0.014f * flashlightLevel
+        paint.color = withAlpha(FLASHLIGHT_BEAM_WHITE, (165f * strength).toInt().coerceIn(0, 220))
+        canvas.drawCircle(0f, 0f, 0.56f + 0.08f * flashlightLevel, paint)
+        paint.style = Paint.Style.FILL
+    }
+
+    private fun drawFlashlightForwardBeam(
+        canvas: Canvas,
+        paint: Paint,
+        gazeX: Float,
+        gazeY: Float,
+        tintColor: Int,
+        flashlightLevel: Float,
+        eyeFlicker: Float,
+        apertureFactor: Float,
+        phase: Float,
+    ) {
+        val strength = (flashlightLevel * eyeFlicker * apertureFactor).coerceIn(0f, 1f)
+        if (strength <= 0.01f) return
+
+        val beamX = gazeX * 1.9f
+        val beamY = gazeY * 1.9f
+        val shimmer = 0.94f + 0.06f * sin(phase * 6.0 * PI).toFloat()
+
+        // 1. Soft forward projector beam pool aimed gently along the eye's gaze vector
+        val projectorRadius = (1.55f + flashlightLevel * 0.85f) * shimmer
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.shader = RadialGradient(
+            beamX, beamY, projectorRadius,
+            intArrayOf(
+                withAlpha(Color.WHITE, (148f * strength).toInt().coerceIn(0, 210)),
+                withAlpha(FLASHLIGHT_BEAM_WHITE, (86f * strength).toInt().coerceIn(0, 155)),
+                withAlpha(blendColor(tintColor, FLASHLIGHT_BEAM_WHITE, 0.55f), (26f * strength).toInt().coerceIn(0, 70)),
+                withAlpha(tintColor, 0),
+            ),
+            floatArrayOf(0f, 0.24f, 0.58f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawCircle(beamX, beamY, projectorRadius, paint)
+        paint.shader = null
+
+        // 2. Crisp optical lens-flare star rays radiating from the emitter center
+        val prevCap = paint.strokeCap
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        val rayAngles = floatArrayOf(0f, 90f, 45f, 135f)
+        for (i in rayAngles.indices) {
+            val isAxis = i < 2
+            val rayLength = (if (isAxis) 1.38f else 0.92f) * (0.65f + 0.35f * flashlightLevel) * shimmer
+            val rad = Math.toRadians(rayAngles[i].toDouble())
+            val dx = (cos(rad) * rayLength).toFloat()
+            val dy = (sin(rad) * rayLength).toFloat()
+            val rayAlpha = ((if (isAxis) 128f else 82f) * strength).toInt().coerceIn(0, 185)
+            paint.shader = LinearGradient(
+                gazeX - dx, gazeY - dy,
+                gazeX + dx, gazeY + dy,
+                intArrayOf(
+                    withAlpha(FLASHLIGHT_BEAM_WHITE, 0),
+                    withAlpha(Color.WHITE, rayAlpha),
+                    withAlpha(FLASHLIGHT_BEAM_WHITE, 0),
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            paint.strokeWidth = if (isAxis) 0.055f + 0.025f * flashlightLevel else 0.036f
+            canvas.drawLine(gazeX - dx, gazeY - dy, gazeX + dx, gazeY + dy, paint)
+        }
+        paint.shader = null
+        paint.strokeCap = prevCap
+        paint.style = Paint.Style.FILL
+    }
+
     private companion object {
         const val LOW_BATTERY_WARN_COLOR: Int = 0xffff3d2e.toInt()
         const val THERMAL_STRESS_WARM: Int = 0xffff8a2b.toInt()
         const val THERMAL_STRESS_HOT: Int = 0xffff331f.toInt()
+        const val FLASHLIGHT_BEAM_WHITE: Int = 0xfffffaf0.toInt()
 
         fun glitchHash(seed: Int, a: Int, b: Int): Float {
             val raw = sin(seed * 0.0137 + a * 12.9898 + b * 78.233) * 43758.5453
-            return (raw - kotlin.math.floor(raw)).toFloat()
+            return (raw - floor(raw)).toFloat()
         }
 
         fun withAlpha(color: Int, alpha: Int): Int =

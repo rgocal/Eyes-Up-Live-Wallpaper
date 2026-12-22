@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.settings
 
 import android.content.Context
 import android.content.Intent
@@ -7,15 +7,36 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.SharedPreferencesMigration
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.collections.get
+import kotlin.collections.iterator
 
+/**
+ * SemVer-inspired comparable version model parsed from GitHub tag names (e.g. `v1.03`,
+ * `1.2.0-beta.1`) and Android `versionName` strings.
+ *
+ * Numeric core parts are zero-padded during comparison and optional pre-release identifiers follow
+ * SemVer precedence rules (stable > pre-release; numeric identifiers < alphanumeric identifiers).
+ */
 data class AppVersion(
     val raw: String,
     val coreParts: List<Int>,
@@ -136,13 +157,23 @@ enum class VersionRelation {
     UNKNOWN,
 }
 
+/**
+ * Metadata for a single downloadable asset attached to a [GitHubRelease], including GitHub's
+ * cumulative [downloadCount].
+ */
 data class ReleaseAsset(
     val name: String,
     val downloadUrl: String,
     val sizeBytes: Long,
     val contentType: String,
+    val downloadCount: Long = 0L,
 )
 
+/**
+ * Parsed GitHub release entry with computed [apkAsset] selection, aggregate
+ * [totalDownloadCount] (preferring APK assets when present), and [relationTo] comparison against
+ * the installed [AppVersion].
+ */
 data class GitHubRelease(
     val tagName: String,
     val name: String,
@@ -156,6 +187,16 @@ data class GitHubRelease(
 ) {
     val displayTitle: String
         get() = name.ifBlank { tagName }
+
+    val totalDownloadCount: Long
+        get() {
+            val apkAssets = assets.filter { asset ->
+                asset.name.endsWith(".apk", ignoreCase = true) ||
+                    asset.contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
+            }
+            val targetAssets = if (apkAssets.isNotEmpty()) apkAssets else assets
+            return targetAssets.sumOf { it.downloadCount.coerceAtLeast(0L) }
+        }
 
     val apkAsset: ReleaseAsset?
         get() {
@@ -179,16 +220,35 @@ data class GitHubRelease(
     }
 }
 
+/**
+ * Loading state for matching the currently installed app version to its published [GitHubRelease]
+ * so `GhostSettingsScreen`'s About dialog can show current release download telemetry.
+ */
+sealed interface CurrentReleaseInfo {
+    data object Unchecked : CurrentReleaseInfo
+    data object Loading : CurrentReleaseInfo
+    data class Loaded(val release: GitHubRelease) : CurrentReleaseInfo
+    data object NotFound : CurrentReleaseInfo
+    data object Unavailable : CurrentReleaseInfo
+}
+
+/**
+ * Result of an update check against GitHub Releases, carrying both the update evaluation and any
+ * matched [currentRelease] metadata discovered in the same response.
+ */
 sealed interface UpdateCheckOutcome {
     val currentVersionName: String
     val currentVersion: AppVersion?
     val recentReleases: List<GitHubRelease>
+    val currentRelease: GitHubRelease?
+        get() = null
 
     data class UpdateAvailable(
         override val currentVersionName: String,
         override val currentVersion: AppVersion?,
         val latestRelease: GitHubRelease,
         override val recentReleases: List<GitHubRelease>,
+        override val currentRelease: GitHubRelease? = null,
     ) : UpdateCheckOutcome
 
     data class UpToDate(
@@ -196,12 +256,14 @@ sealed interface UpdateCheckOutcome {
         override val currentVersion: AppVersion?,
         val latestRelease: GitHubRelease,
         override val recentReleases: List<GitHubRelease>,
+        override val currentRelease: GitHubRelease? = null,
     ) : UpdateCheckOutcome
 
     data class NoReleasesFound(
         override val currentVersionName: String,
         override val currentVersion: AppVersion?,
         override val recentReleases: List<GitHubRelease> = emptyList(),
+        override val currentRelease: GitHubRelease? = null,
     ) : UpdateCheckOutcome
 
     data class Error(
@@ -218,12 +280,17 @@ sealed interface ApkInstallLaunchResult {
     data class Failed(val message: String) : ApkInstallLaunchResult
 }
 
+/**
+ * Immutable UI state consumed by [com.gocalsd.eyesUpLive.MainActivity] and rendered by
+ * `UpdatesDialog` / `DisclaimerDialog` in `GhostSettingsScreen.kt`.
+ */
 data class OtaUiState(
     val currentVersionName: String = "1.0",
     val isChecking: Boolean = false,
     val autoCheckEnabled: Boolean = true,
     val includePrereleases: Boolean = false,
     val outcome: UpdateCheckOutcome? = null,
+    val currentReleaseInfo: CurrentReleaseInfo = CurrentReleaseInfo.Unchecked,
     val isDownloading: Boolean = false,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
@@ -238,6 +305,10 @@ data class OtaUiState(
         get() = (outcome as? UpdateCheckOutcome.UpdateAvailable)?.latestRelease
 }
 
+/**
+ * Minimal recursive-descent JSON parser used by [OtaUpdater] to parse GitHub Releases API payloads
+ * cleanly on JVM unit tests as well as Android runtime without external JSON dependencies.
+ */
 internal object SimpleJsonParser {
     fun parse(json: String): Any? {
         val reader = Reader(json)
@@ -417,42 +488,84 @@ internal object SimpleJsonParser {
     }
 }
 
+private const val OTA_DATASTORE_NAME = "ota_updater"
+
+private val Context.otaUpdaterDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = OTA_DATASTORE_NAME,
+    produceMigrations = { context ->
+        listOf(SharedPreferencesMigration(context, OTA_DATASTORE_NAME))
+    },
+)
+
+data class OtaPreferences(
+    val autoCheckEnabled: Boolean = true,
+    val includePrereleases: Boolean = false,
+    val lastCheckEpochMs: Long = 0L,
+)
+
+/**
+ * Coordinates GitHub Releases OTA update checks, current-release download count lookups, APK
+ * downloading, `FileProvider` package-installer launches, and DataStore update preferences.
+ *
+ * ### Communication Overview
+ * - Called from [com.gocalsd.eyesUpLive.MainActivity] coroutines on `Dispatchers.IO`.
+ * - Persists user auto-check and pre-release channel preferences in `ota_updater` DataStore.
+ * - Feeds [OtaUiState] and [CurrentReleaseInfo] back to `GhostSettingsScreen` dialogs.
+ */
 object OtaUpdater {
     const val GITHUB_OWNER: String = "rgocal"
     const val GITHUB_REPO: String = "Eyes-Up-Live-Wallpaper"
     const val RELEASES_API_URL: String =
-        "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=10"
+        "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=20"
+    const val RELEASE_BY_TAG_API_PREFIX: String =
+        "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/tags/"
     const val RELEASES_PAGE_URL: String =
         "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val AUTO_CHECK_INTERVAL_MS: Long = 6L * 60L * 60L * 1000L
 
-    private const val PREFS_NAME = "ota_updater"
-    private const val KEY_AUTO_CHECK = "auto_check_enabled"
-    private const val KEY_INCLUDE_PRERELEASES = "include_prereleases"
-    private const val KEY_LAST_CHECK_MS = "last_check_epoch_ms"
+    private val KEY_AUTO_CHECK = booleanPreferencesKey("auto_check_enabled")
+    private val KEY_INCLUDE_PRERELEASES = booleanPreferencesKey("include_prereleases")
+    private val KEY_LAST_CHECK_MS = longPreferencesKey("last_check_epoch_ms")
 
-    fun isAutoCheckEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_AUTO_CHECK, true)
-
-    fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_AUTO_CHECK, enabled).apply()
+    suspend fun readPreferences(context: Context): OtaPreferences {
+        val prefs = dataStore(context).data
+            .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+            .first()
+        return OtaPreferences(
+            autoCheckEnabled = prefs[KEY_AUTO_CHECK] ?: true,
+            includePrereleases = prefs[KEY_INCLUDE_PRERELEASES] ?: false,
+            lastCheckEpochMs = prefs[KEY_LAST_CHECK_MS] ?: 0L,
+        )
     }
 
-    fun isIncludePrereleases(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_INCLUDE_PRERELEASES, false)
+    suspend fun isAutoCheckEnabled(context: Context): Boolean =
+        readPreferences(context).autoCheckEnabled
 
-    fun setIncludePrereleases(context: Context, include: Boolean) {
-        prefs(context).edit().putBoolean(KEY_INCLUDE_PRERELEASES, include).apply()
+    suspend fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
+        dataStore(context).edit { prefs ->
+            prefs[KEY_AUTO_CHECK] = enabled
+        }
     }
 
-    fun shouldRunAutoCheck(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (!isAutoCheckEnabled(context)) return false
-        val last = prefs(context).getLong(KEY_LAST_CHECK_MS, 0L)
-        return nowMs - last >= AUTO_CHECK_INTERVAL_MS
+    suspend fun isIncludePrereleases(context: Context): Boolean =
+        readPreferences(context).includePrereleases
+
+    suspend fun setIncludePrereleases(context: Context, include: Boolean) {
+        dataStore(context).edit { prefs ->
+            prefs[KEY_INCLUDE_PRERELEASES] = include
+        }
     }
 
-    fun recordCheckTimestamp(context: Context, nowMs: Long = System.currentTimeMillis()) {
-        prefs(context).edit().putLong(KEY_LAST_CHECK_MS, nowMs).apply()
+    suspend fun shouldRunAutoCheck(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val prefs = readPreferences(context)
+        if (!prefs.autoCheckEnabled) return false
+        return nowMs - prefs.lastCheckEpochMs >= AUTO_CHECK_INTERVAL_MS
+    }
+
+    suspend fun recordCheckTimestamp(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        dataStore(context).edit { prefs ->
+            prefs[KEY_LAST_CHECK_MS] = nowMs
+        }
     }
 
     fun getCurrentVersionName(context: Context): String {
@@ -479,48 +592,76 @@ object OtaUpdater {
         val results = ArrayList<GitHubRelease>(root.size)
         for (entry in root) {
             val obj = entry as? Map<*, *> ?: continue
-            val tagName = (obj["tag_name"] as? String).orEmpty().trim()
-            val name = (obj["name"] as? String).orEmpty().trim()
-            val body = (obj["body"] as? String).orEmpty().trim()
-            val htmlUrl = (obj["html_url"] as? String).orEmpty().trim()
-            val publishedAt = ((obj["published_at"] as? String) ?: (obj["created_at"] as? String))
-                .orEmpty()
-                .trim()
-            val isDraft = (obj["draft"] as? Boolean) ?: false
-            val isPrerelease = (obj["prerelease"] as? Boolean) ?: false
-
-            val rawAssets = obj["assets"] as? List<*> ?: emptyList<Any?>()
-            val assets = rawAssets.mapNotNull { rawAsset ->
-                val assetObj = rawAsset as? Map<*, *> ?: return@mapNotNull null
-                val assetName = (assetObj["name"] as? String).orEmpty().trim()
-                val downloadUrl = (assetObj["browser_download_url"] as? String).orEmpty().trim()
-                if (assetName.isEmpty() || downloadUrl.isEmpty()) return@mapNotNull null
-                val sizeBytes = (assetObj["size"] as? Number)?.toLong() ?: 0L
-                val contentType = (assetObj["content_type"] as? String).orEmpty().trim()
-                ReleaseAsset(
-                    name = assetName,
-                    downloadUrl = downloadUrl,
-                    sizeBytes = sizeBytes,
-                    contentType = contentType,
-                )
-            }
-
-            val parsedVersion = AppVersion.parseOrNull(tagName) ?: AppVersion.parseOrNull(name)
-            results.add(
-                GitHubRelease(
-                    tagName = tagName,
-                    name = name,
-                    body = body,
-                    htmlUrl = htmlUrl.ifBlank { RELEASES_PAGE_URL },
-                    publishedAt = publishedAt,
-                    isDraft = isDraft,
-                    isPrerelease = isPrerelease,
-                    parsedVersion = parsedVersion,
-                    assets = assets,
-                ),
-            )
+            results.add(parseReleaseMap(obj))
         }
         return results
+    }
+
+    fun parseSingleReleaseJson(json: String): GitHubRelease {
+        val obj = SimpleJsonParser.parse(json) as? Map<*, *>
+            ?: throw IllegalArgumentException("Expected JSON object for release")
+        return parseReleaseMap(obj)
+    }
+
+    private fun parseReleaseMap(obj: Map<*, *>): GitHubRelease {
+        val tagName = (obj["tag_name"] as? String).orEmpty().trim()
+        val name = (obj["name"] as? String).orEmpty().trim()
+        val body = (obj["body"] as? String).orEmpty().trim()
+        val htmlUrl = (obj["html_url"] as? String).orEmpty().trim()
+        val publishedAt = ((obj["published_at"] as? String) ?: (obj["created_at"] as? String))
+            .orEmpty()
+            .trim()
+        val isDraft = (obj["draft"] as? Boolean) ?: false
+        val isPrerelease = (obj["prerelease"] as? Boolean) ?: false
+
+        val rawAssets = obj["assets"] as? List<*> ?: emptyList<Any?>()
+        val assets = rawAssets.mapNotNull { rawAsset ->
+            val assetObj = rawAsset as? Map<*, *> ?: return@mapNotNull null
+            val assetName = (assetObj["name"] as? String).orEmpty().trim()
+            val downloadUrl = (assetObj["browser_download_url"] as? String).orEmpty().trim()
+            if (assetName.isEmpty() || downloadUrl.isEmpty()) return@mapNotNull null
+            val sizeBytes = (assetObj["size"] as? Number)?.toLong() ?: 0L
+            val contentType = (assetObj["content_type"] as? String).orEmpty().trim()
+            val downloadCount = (assetObj["download_count"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+            ReleaseAsset(
+                name = assetName,
+                downloadUrl = downloadUrl,
+                sizeBytes = sizeBytes,
+                contentType = contentType,
+                downloadCount = downloadCount,
+            )
+        }
+
+        val parsedVersion = AppVersion.parseOrNull(tagName) ?: AppVersion.parseOrNull(name)
+        return GitHubRelease(
+            tagName = tagName,
+            name = name,
+            body = body,
+            htmlUrl = htmlUrl.ifBlank { RELEASES_PAGE_URL },
+            publishedAt = publishedAt,
+            isDraft = isDraft,
+            isPrerelease = isPrerelease,
+            parsedVersion = parsedVersion,
+            assets = assets,
+        )
+    }
+
+    fun findReleaseForVersion(
+        releases: List<GitHubRelease>,
+        currentVersionName: String,
+    ): GitHubRelease? {
+        val nonDrafts = releases.filter { !it.isDraft }
+        val currentVersion = AppVersion.parseOrNull(currentVersionName)
+        if (currentVersion != null) {
+            nonDrafts.firstOrNull { it.relationTo(currentVersion) == VersionRelation.CURRENT }?.let {
+                return it
+            }
+        }
+        val cleanVersion = currentVersionName.trim().removePrefix("v").removePrefix("V")
+        if (cleanVersion.isEmpty()) return null
+        return nonDrafts.firstOrNull { release ->
+            release.tagName.trim().removePrefix("v").removePrefix("V").equals(cleanVersion, ignoreCase = true)
+        }
     }
 
     fun evaluateReleases(
@@ -530,6 +671,7 @@ object OtaUpdater {
     ): UpdateCheckOutcome {
         val currentVersion = AppVersion.parseOrNull(currentVersionName)
         val nonDraftReleases = releases.filter { !it.isDraft }
+        val currentRelease = findReleaseForVersion(nonDraftReleases, currentVersionName)
         val eligibleReleases = nonDraftReleases.filter { includePrereleases || !it.isPrerelease }
 
         if (eligibleReleases.isEmpty()) {
@@ -537,6 +679,7 @@ object OtaUpdater {
                 currentVersionName = currentVersionName,
                 currentVersion = currentVersion,
                 recentReleases = nonDraftReleases,
+                currentRelease = currentRelease,
             )
         }
 
@@ -561,6 +704,7 @@ object OtaUpdater {
                 currentVersion = currentVersion,
                 latestRelease = latestRelease,
                 recentReleases = eligibleReleases,
+                currentRelease = currentRelease,
             )
         } else {
             UpdateCheckOutcome.UpToDate(
@@ -568,14 +712,57 @@ object OtaUpdater {
                 currentVersion = currentVersion,
                 latestRelease = latestRelease,
                 recentReleases = eligibleReleases,
+                currentRelease = currentRelease,
             )
+        }
+    }
+
+    suspend fun fetchCurrentReleaseInfo(
+        context: Context,
+    ): CurrentReleaseInfo = withContext(Dispatchers.IO) {
+        val currentVersionName = getCurrentVersionName(context)
+        val userAgent = "EyesUpLive-Android/$currentVersionName"
+        try {
+            val releasesJson = fetchUrlText(
+                urlString = RELEASES_API_URL,
+                userAgent = userAgent,
+            )
+            val releases = parseReleasesJson(releasesJson)
+            findReleaseForVersion(releases, currentVersionName)?.let { matched ->
+                return@withContext CurrentReleaseInfo.Loaded(matched)
+            }
+            if (releases.size < 20) {
+                return@withContext CurrentReleaseInfo.NotFound
+            }
+
+            // Fallback: look up older release directly by tag if it fell past the first page.
+            val clean = currentVersionName.trim().removePrefix("v").removePrefix("V")
+            val candidateTags = listOf("v$clean", clean).distinct().filter { it.isNotBlank() }
+            for (tag in candidateTags) {
+                try {
+                    val singleJson = fetchUrlText(
+                        urlString = "$RELEASE_BY_TAG_API_PREFIX${Uri.encode(tag)}",
+                        userAgent = userAgent,
+                    )
+                    val release = parseSingleReleaseJson(singleJson)
+                    if (!release.isDraft) {
+                        return@withContext CurrentReleaseInfo.Loaded(release)
+                    }
+                } catch (e: HttpStatusException) {
+                    if (e.statusCode != 404) throw e
+                }
+            }
+            CurrentReleaseInfo.NotFound
+        } catch (_: Exception) {
+            CurrentReleaseInfo.Unavailable
         }
     }
 
     suspend fun checkForUpdates(
         context: Context,
-        includePrereleases: Boolean = isIncludePrereleases(context),
+        includePrereleases: Boolean? = null,
     ): UpdateCheckOutcome = withContext(Dispatchers.IO) {
+        val resolvedIncludePrereleases = includePrereleases ?: isIncludePrereleases(context)
         val currentVersionName = getCurrentVersionName(context)
         val currentVersion = AppVersion.parseOrNull(currentVersionName)
         try {
@@ -588,7 +775,7 @@ object OtaUpdater {
             evaluateReleases(
                 releases = releases,
                 currentVersionName = currentVersionName,
-                includePrereleases = includePrereleases,
+                includePrereleases = resolvedIncludePrereleases,
             )
         } catch (e: HttpStatusException) {
             val msg = when {
@@ -730,6 +917,10 @@ object OtaUpdater {
         }
     }
 
+    fun formatCount(count: Long): String {
+        return NumberFormat.getIntegerInstance(Locale.getDefault()).format(count.coerceAtLeast(0L))
+    }
+
     fun formatPublishedDate(isoTimestamp: String): String {
         if (isoTimestamp.isBlank()) return ""
         return isoTimestamp.substringBefore('T').trim()
@@ -740,14 +931,14 @@ object OtaUpdater {
         val kb = bytes / 1024.0
         val mb = kb / 1024.0
         return if (mb >= 1.0) {
-            String.format(java.util.Locale.US, "%.1f MB", mb)
+            String.format(Locale.US, "%.1f MB", mb)
         } else {
-            String.format(java.util.Locale.US, "%.0f KB", kb)
+            String.format(Locale.US, "%.0f KB", kb)
         }
     }
 
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private fun dataStore(context: Context): DataStore<Preferences> =
+        context.applicationContext.otaUpdaterDataStore
 
     private fun fetchUrlText(urlString: String, userAgent: String): String {
         val connection = openConnectionWithRedirects(

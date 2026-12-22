@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.settings
 
 import android.graphics.Color as AndroidColor
 import android.net.Uri
@@ -54,7 +54,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -83,16 +83,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.gocalsd.eyesUpLive.GhostEyePreview
+import com.gocalsd.eyesUpLive.R
 
 private val GhostDarkColorScheme = darkColorScheme(
     primary = Color(0xff59eaff),
@@ -115,6 +124,10 @@ private val GhostDarkColorScheme = darkColorScheme(
     outlineVariant = Color(0xff1e3144),
 )
 
+/**
+ * Material 3 dark theme wrapper for the EyesUpLive customization interface using
+ * [GhostDarkColorScheme].
+ */
 @Composable
 fun GhostTheme(content: @Composable () -> Unit) {
     MaterialTheme(
@@ -123,6 +136,18 @@ fun GhostTheme(content: @Composable () -> Unit) {
     )
 }
 
+/**
+ * Top-level Compose customization screen hosting the live [PreviewCard], tabbed setting sections
+ * ([SettingsSection]), wallpaper action bar, [DisclaimerDialog], and [UpdatesDialog].
+ *
+ * Communicates strictly through unidirectional state and callbacks provided by
+ * [com.gocalsd.eyesUpLive.MainActivity]:
+ * - [settings] / [onUpdateSettings] / [onResetSettings] bind to [GhostSettingsStore].
+ * - [onBackgroundPicked] / [onRemoveBackground] / [onSyncMaterialWallpaper] / [onSetWallpaper]
+ *   delegate photo import, Material You sync, and live wallpaper activation.
+ * - [otaState] and update callbacks coordinate in-app GitHub release checks, current release
+ *   download telemetry, and APK installation.
+ */
 @Composable
 fun GhostWallpaperSetup(
     settings: GhostSettings = GhostSettings(),
@@ -144,11 +169,18 @@ fun GhostWallpaperSetup(
     onCancelDownload: () -> Unit = {},
     onOpenReleasePage: (String) -> Unit = {},
     onGrantInstallPermission: () -> Unit = {},
+    onEnsureCurrentReleaseInfo: () -> Unit = {},
     initialShowUpdates: Boolean = false,
 ) {
     var fullScreenPreview by rememberSaveable { mutableStateOf(false) }
     var showDisclaimerDialog by rememberSaveable { mutableStateOf(initialShowDisclaimer) }
     var showUpdatesDialog by rememberSaveable { mutableStateOf(initialShowUpdates) }
+
+    LaunchedEffect(showDisclaimerDialog) {
+        if (showDisclaimerDialog) {
+            onEnsureCurrentReleaseInfo()
+        }
+    }
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
@@ -274,6 +306,8 @@ fun GhostWallpaperSetup(
     if (showDisclaimerDialog) {
         DisclaimerDialog(
             currentVersionName = otaState.currentVersionName,
+            currentReleaseInfo = otaState.currentReleaseInfo,
+            isChecking = otaState.isChecking,
             hasUpdateAvailable = otaState.hasUpdateAvailable,
             onOpenUpdates = {
                 showDisclaimerDialog = false
@@ -301,6 +335,11 @@ fun GhostWallpaperSetup(
     }
 }
 
+/**
+ * Interactive preview card embedding [com.gocalsd.eyesUpLive.GhostEyePreview] alongside top-bar
+ * actions to expand fullscreen, inspect app info/disclaimer, or open OTA updates (with an
+ * indicator badge when [OtaUiState.hasUpdateAvailable] is true).
+ */
 @Composable
 private fun PreviewCard(
     settings: GhostSettings,
@@ -450,13 +489,66 @@ private fun InfoBadgeIcon(
     }
 }
 
+/**
+ * About and legal disclaimer dialog showing the installed version name, live GitHub download count
+ * for the matching release ([currentReleaseInfo]), legal attribution notice, and a shortcut to
+ * [UpdatesDialog].
+ */
 @Composable
 private fun DisclaimerDialog(
     currentVersionName: String,
+    currentReleaseInfo: CurrentReleaseInfo,
+    isChecking: Boolean,
     hasUpdateAvailable: Boolean,
     onOpenUpdates: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val uriHandler = LocalUriHandler.current
+    val linkColor = MaterialTheme.colorScheme.primary
+    val creatorPrefix = stringResource(R.string.disclaimer_creator_prefix)
+    val creatorBrand = stringResource(R.string.disclaimer_creator_brand)
+    val creatorUrl = stringResource(R.string.disclaimer_creator_url)
+    val creatorText = remember(creatorPrefix, creatorBrand, creatorUrl, linkColor) {
+        buildAnnotatedString {
+            append(creatorPrefix.trimEnd())
+            append(' ')
+            withLink(
+                LinkAnnotation.Url(
+                    url = creatorUrl,
+                    styles = TextLinkStyles(
+                        style = SpanStyle(
+                            color = linkColor,
+                            fontWeight = FontWeight.Medium,
+                            textDecoration = TextDecoration.Underline,
+                        ),
+                    ),
+                    linkInteractionListener = {
+                        try {
+                            uriHandler.openUri(creatorUrl)
+                        } catch (_: Exception) {
+                            // Ignore if no browser activity can handle the URL.
+                        }
+                    },
+                ),
+            ) {
+                append(creatorBrand)
+            }
+        }
+    }
+
+    val downloadsText = when {
+        currentReleaseInfo is CurrentReleaseInfo.Loaded ->
+            "Current release downloads: ${OtaUpdater.formatCount(currentReleaseInfo.release.totalDownloadCount)}"
+        currentReleaseInfo is CurrentReleaseInfo.Loading || isChecking ->
+            "Current release downloads: Checking GitHub…"
+        currentReleaseInfo is CurrentReleaseInfo.NotFound ->
+            "Current release downloads: Not published on GitHub yet"
+        currentReleaseInfo is CurrentReleaseInfo.Unavailable ->
+            "Current release downloads: Unavailable"
+        else ->
+            "Current release downloads: —"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -477,10 +569,22 @@ private fun DisclaimerDialog(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "Installed version: v$currentVersionName",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = creatorText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Installed version: v$currentVersionName",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = downloadsText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -508,6 +612,11 @@ private fun DisclaimerDialog(
     )
 }
 
+/**
+ * Modal OTA update manager UI presenting update check status, release notes, recent release
+ * history with download counts, auto-check / pre-release toggles, download progress, and install
+ * permission actions backed by [OtaUpdater].
+ */
 @Composable
 private fun UpdatesDialog(
     otaState: OtaUiState,
@@ -893,6 +1002,10 @@ private enum class SettingsSection(val label: String) {
     BACKGROUND("Backdrop"),
 }
 
+/**
+ * Tabbed configuration panel rendering the controls for the selected [SettingsSection] (`EYE`,
+ * `SHELL`, `EFFECTS`, or `BACKGROUND`) and bottom reset / apply-wallpaper action buttons.
+ */
 @Composable
 private fun SettingsAndActionsColumn(
     settings: GhostSettings,
@@ -922,10 +1035,12 @@ private fun SettingsAndActionsColumn(
             color = MaterialTheme.colorScheme.surfaceContainer
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                PrimaryTabRow(
+                PrimaryScrollableTabRow(
                     selectedTabIndex = activeSection.ordinal,
+                    modifier = Modifier.fillMaxWidth(),
                     containerColor = Color.Transparent,
                     contentColor = MaterialTheme.colorScheme.primary,
+                    edgePadding = 16.dp,
                     divider = { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant) },
                 ) {
                     SettingsSection.entries.forEach { section ->
@@ -1034,6 +1149,55 @@ private fun SettingsAndActionsColumn(
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
+                                        text = "Shell style",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = settings.shellStyle.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+
+                                SingleChoiceSegmentedButtonRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    val styles = GhostShellStyle.entries
+                                    styles.forEachIndexed { index, styleOption ->
+                                        SegmentedButton(
+                                            selected = settings.shellStyle == styleOption,
+                                            onClick = {
+                                                onUpdateSettings { it.copy(shellStyle = styleOption) }
+                                            },
+                                            shape = SegmentedButtonDefaults.itemShape(
+                                                index = index,
+                                                count = styles.size,
+                                            ),
+                                            colors = SegmentedButtonDefaults.colors(
+                                                activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                activeBorderColor = MaterialTheme.colorScheme.primary,
+                                                inactiveBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                                            ),
+                                            icon = {},
+                                        ) {
+                                            Text(
+                                                text = styleOption.label,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
                                         text = "Ghost size",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -1129,7 +1293,11 @@ private fun SettingsAndActionsColumn(
 
                             ColorSection(
                                 title = "Shell secondary",
-                                subtitle = "Top and bottom shell tips",
+                                subtitle = if (settings.shellStyle == GhostShellStyle.SPHERE) {
+                                    "Orbital inlays and polar keystones"
+                                } else {
+                                    "Top and bottom shell tips"
+                                },
                                 swatchGroupLabel = "Shell secondary",
                                 presets = GhostSettings.SHELL_PRESET_COLORS,
                                 allowBrightness = true,
@@ -1865,6 +2033,19 @@ private fun GhostSettingsEffectsPreview() {
                 shellEffect = ShellEffect.RUST,
             ),
             initialTabIndex = 2,
+        )
+    }
+}
+
+@Preview(showBackground = true, name = "Ghost settings (sphere shell)")
+@Composable
+private fun GhostSettingsSpherePreview() {
+    GhostTheme {
+        GhostWallpaperSetup(
+            settings = GhostSettings(
+                shellStyle = GhostShellStyle.SPHERE,
+            ),
+            initialTabIndex = 1,
         )
     }
 }

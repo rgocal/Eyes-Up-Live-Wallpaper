@@ -42,6 +42,26 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.gocalsd.eyesUpLive.listeners.BatteryState
+import com.gocalsd.eyesUpLive.listeners.BatteryStatusListener
+import com.gocalsd.eyesUpLive.listeners.DeviceThermalListener
+import com.gocalsd.eyesUpLive.listeners.FlashlightListener
+import com.gocalsd.eyesUpLive.listeners.GyroSensorListener
+import com.gocalsd.eyesUpLive.retina.EyeMotion
+import com.gocalsd.eyesUpLive.retina.GhostEye
+import com.gocalsd.eyesUpLive.settings.ApkInstallLaunchResult
+import com.gocalsd.eyesUpLive.settings.CurrentReleaseInfo
+import com.gocalsd.eyesUpLive.settings.GhostSettings
+import com.gocalsd.eyesUpLive.settings.GhostSettingsStore
+import com.gocalsd.eyesUpLive.settings.GhostTheme
+import com.gocalsd.eyesUpLive.settings.GhostWallpaperSetup
+import com.gocalsd.eyesUpLive.settings.GitHubRelease
+import com.gocalsd.eyesUpLive.settings.OtaUiState
+import com.gocalsd.eyesUpLive.settings.OtaUpdater
+import com.gocalsd.eyesUpLive.settings.UpdateCheckOutcome
+import com.gocalsd.eyesUpLive.shell.createGhostShell
+import com.gocalsd.eyesUpLive.wallpaper.CustomBackgroundManager
+import com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +69,32 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+/**
+ * Primary configuration and preview host activity for EyesUpLive.
+ *
+ * ### Internal Responsibilities
+ * - **Settings & Persistence Coordination**: Collects [GhostSettingsStore.settings] as reactive
+ *   Compose state and dispatches user modifications back through [GhostSettingsStore.update] and
+ *   [GhostSettingsStore.reset], keeping both the in-app preview and any running
+ *   [GhostWallpaperService] synchronized.
+ * - **Custom Background & Material You Sync**: Handles photo picker selection via
+ *   [importCustomBackground], writes scaled JPEG assets through [CustomBackgroundManager], removes
+ *   assets via [removeCustomBackground], and optionally syncs lock/home static wallpaper colors
+ *   through [applyCustomBackgroundAsNormalWallpaper] before opening [openWallpaperPicker].
+ * - **In-App OTA Updater Lifecycle**: Owns [otaState] and background coroutine jobs
+ *   ([updateCheckJob], [updateDownloadJob], [currentReleaseCheckJob]) delegating GitHub release
+ *   polling, current-version download telemetry, APK downloading, and package-installer handoff
+ *   to [OtaUpdater].
+ *
+ * ### Inter-Class Communication
+ * - Upstream UI events flow from [GhostWallpaperSetup] (in `GhostSettingsScreen.kt`) into
+ *   [MainActivity] callbacks.
+ * - Settings updates persist via [GhostSettingsStore] (`DataStore`), which the live wallpaper
+ *   engine also reads.
+ * - Live interactive preview is rendered by [GhostEyePreview], mirroring the same hardware
+ *   listeners, [EyeMotion] simulation, [com.gocalsd.eyesUpLive.shell.GhostShell], and [GhostEye]
+ *   pipeline as [GhostWallpaperService].
+ */
 class MainActivity : ComponentActivity() {
     private val settingsStore by lazy { GhostSettingsStore.get(this) }
     private var backgroundStatusMessage by mutableStateOf<String?>(null)
@@ -56,16 +102,24 @@ class MainActivity : ComponentActivity() {
     private var otaState by mutableStateOf(OtaUiState())
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var currentReleaseCheckJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         otaState = OtaUiState(
             currentVersionName = OtaUpdater.getCurrentVersionName(this),
-            autoCheckEnabled = OtaUpdater.isAutoCheckEnabled(this),
-            includePrereleases = OtaUpdater.isIncludePrereleases(this),
         )
-        if (OtaUpdater.shouldRunAutoCheck(this)) {
-            checkForUpdates()
+        lifecycleScope.launch {
+            val prefs = OtaUpdater.readPreferences(this@MainActivity)
+            otaState = otaState.copy(
+                autoCheckEnabled = prefs.autoCheckEnabled,
+                includePrereleases = prefs.includePrereleases,
+            )
+            if (prefs.autoCheckEnabled &&
+                System.currentTimeMillis() - prefs.lastCheckEpochMs >= OtaUpdater.AUTO_CHECK_INTERVAL_MS
+            ) {
+                checkForUpdates()
+            }
         }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
@@ -95,6 +149,7 @@ class MainActivity : ComponentActivity() {
                     onCancelDownload = ::cancelUpdateDownload,
                     onOpenReleasePage = ::openReleaseUrl,
                     onGrantInstallPermission = ::openUnknownSourcesSettings,
+                    onEnsureCurrentReleaseInfo = ::ensureCurrentReleaseInfo,
                 )
             }
         }
@@ -120,22 +175,50 @@ class MainActivity : ComponentActivity() {
                 context = this@MainActivity,
                 includePrereleases = otaState.includePrereleases,
             )
+            val resolvedCurrentRelease = when {
+                outcome.currentRelease != null -> CurrentReleaseInfo.Loaded(outcome.currentRelease!!)
+                outcome is UpdateCheckOutcome.Error -> {
+                    if (otaState.currentReleaseInfo is CurrentReleaseInfo.Loaded) {
+                        otaState.currentReleaseInfo
+                    } else {
+                        CurrentReleaseInfo.Unavailable
+                    }
+                }
+                else -> CurrentReleaseInfo.NotFound
+            }
             otaState = otaState.copy(
                 currentVersionName = outcome.currentVersionName,
                 isChecking = false,
                 outcome = outcome,
+                currentReleaseInfo = resolvedCurrentRelease,
             )
         }
     }
 
+    private fun ensureCurrentReleaseInfo() {
+        if (otaState.isChecking) return
+        val existing = otaState.currentReleaseInfo
+        if (existing is CurrentReleaseInfo.Loaded || existing is CurrentReleaseInfo.Loading) return
+        currentReleaseCheckJob?.cancel()
+        otaState = otaState.copy(currentReleaseInfo = CurrentReleaseInfo.Loading)
+        currentReleaseCheckJob = lifecycleScope.launch {
+            val info = OtaUpdater.fetchCurrentReleaseInfo(this@MainActivity)
+            otaState = otaState.copy(currentReleaseInfo = info)
+        }
+    }
+
     private fun setAutoUpdateCheckEnabled(enabled: Boolean) {
-        OtaUpdater.setAutoCheckEnabled(this, enabled)
         otaState = otaState.copy(autoCheckEnabled = enabled)
+        lifecycleScope.launch {
+            OtaUpdater.setAutoCheckEnabled(this@MainActivity, enabled)
+        }
     }
 
     private fun setIncludePrereleases(include: Boolean) {
-        OtaUpdater.setIncludePrereleases(this, include)
         otaState = otaState.copy(includePrereleases = include)
+        lifecycleScope.launch {
+            OtaUpdater.setIncludePrereleases(this@MainActivity, include)
+        }
         checkForUpdates()
     }
 
@@ -362,13 +445,31 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Interactive Compose preview surface that mirrors the live wallpaper's full rendering and sensor
+ * pipeline inside the customization screen.
+ *
+ * ### Internal Responsibilities
+ * - **Background Preparation**: Decodes and optionally blurs [GhostSettings.customBackgroundPath]
+ *   off the main thread via [CustomBackgroundManager.loadPreparedBitmap] whenever the path,
+ *   version, or quantized blur bucket changes.
+ * - **Lifecycle-Bound Telemetry**: Outside Compose design-time inspection mode, binds
+ *   [GyroSensorListener], [BatteryStatusListener], [DeviceThermalListener], and
+ *   [FlashlightListener] to the host `LifecycleOwner` (`ON_RESUME` / `ON_PAUSE`) so live hardware
+ *   signals feed [EyeMotion] while the screen is active.
+ * - **Frame & Pointer Loop**: Drives [EyeMotion.advance] every Compose frame via `withFrameNanos`
+ *   and translates pointer drag gestures into [EyeMotion.lookAt] / [EyeMotion.release].
+ * - **Layered Drawing**: Renders background -> [com.gocalsd.eyesUpLive.shell.GhostShell.draw] ->
+ *   [GhostEye.draw] -> [com.gocalsd.eyesUpLive.shell.GhostShell.drawForeground] into the native
+ *   Android `Canvas`, matching the exact pass order of [GhostWallpaperService].
+ */
 @Composable
 fun GhostEyePreview(
     modifier: Modifier = Modifier,
     settings: GhostSettings = GhostSettings(),
 ) {
     val motion = remember { EyeMotion() }
-    val shell = remember { ClassicGhostShell() }
+    val shell = remember(settings.shellStyle) { createGhostShell(settings.shellStyle) }
     val eye = remember { GhostEye() }
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
     var frameTime by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
@@ -430,18 +531,26 @@ fun GhostEyePreview(
                 onThermalChanged = { state -> motion.onThermalChanged(state) },
             )
         }
-        DisposableEffect(lifecycleOwner, gyroListener, batteryListener, thermalListener) {
+        val flashlightListener = remember(context, motion) {
+            FlashlightListener(
+                context = context,
+                onFlashlightChanged = { state -> motion.onFlashlightChanged(state) },
+            )
+        }
+        DisposableEffect(lifecycleOwner, gyroListener, batteryListener, thermalListener, flashlightListener) {
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_RESUME -> {
                         gyroListener.start()
                         batteryListener.start()
                         thermalListener.start()
+                        flashlightListener.start()
                     }
                     Lifecycle.Event.ON_PAUSE -> {
                         gyroListener.stop()
                         batteryListener.stop()
                         thermalListener.stop()
+                        flashlightListener.stop()
                         motion.pause(SystemClock.uptimeMillis())
                     }
                     else -> Unit
@@ -452,12 +561,14 @@ fun GhostEyePreview(
                 gyroListener.start()
                 batteryListener.start()
                 thermalListener.start()
+                flashlightListener.start()
             }
             onDispose {
                 lifecycleOwner.lifecycle.removeObserver(observer)
                 gyroListener.stop()
                 batteryListener.stop()
                 thermalListener.stop()
+                flashlightListener.stop()
             }
         }
     }
@@ -509,6 +620,7 @@ fun GhostEyePreview(
             eyeFocusEnabled = settings.eyeFocusFlareEnabled,
             eyeStretchEnabled = settings.eyeStretchEnabled,
             shellEffect = settings.shellEffect,
+            shellStyle = settings.shellStyle,
         )
         val center = PointF(size.width / 2f, size.height / 2f)
         val radius = size.minDimension * animatedRadiusFraction
@@ -537,6 +649,16 @@ fun GhostEyePreview(
                 native.drawRect(0f, 0f, size.width, size.height, paint)
                 paint.shader = null
             }
+            val activeEyeFlare = maxOf(
+                motion.eyeFlare,
+                motion.reviveGlow * 0.85f,
+                motion.surgeFlare * 0.92f,
+                motion.chargingSurgeFlare * 0.96f,
+                motion.cosmicFlare * 0.78f,
+                motion.floraFlare * 0.45f,
+                motion.solarFlare * 0.85f,
+                motion.flashlightLevel * 0.92f,
+            )
             shell.draw(
                 native, center, radius, paint,
                 motion.phase, motion.shellPhase,
@@ -558,6 +680,11 @@ fun GhostEyePreview(
                 solarFlare = motion.solarFlare,
                 scorchMarks = motion.scorchMarks,
                 solarParticles = motion.solarParticles,
+                eyeEffect = settings.eyeEffect,
+                eyeEffectColor = settings.eyeEffectColor,
+                eyeFlare = activeEyeFlare,
+                eyeFlicker = motion.eyeFlicker,
+                flashlightLevel = motion.flashlightLevel,
             )
             eye.draw(
                 native, center, radius, paint,
@@ -567,15 +694,7 @@ fun GhostEyePreview(
                 eyeEffect = settings.eyeEffect,
                 eyeEffectColor = settings.eyeEffectColor,
                 focusScale = motion.eyeFocusScale,
-                eyeFlare = maxOf(
-                    motion.eyeFlare,
-                    motion.reviveGlow * 0.85f,
-                    motion.surgeFlare * 0.92f,
-                    motion.chargingSurgeFlare * 0.96f,
-                    motion.cosmicFlare * 0.78f,
-                    motion.floraFlare * 0.45f,
-                    motion.solarFlare * 0.85f,
-                ),
+                eyeFlare = activeEyeFlare,
                 retinaStretch = motion.retinaStretch,
                 vitality = 1f - maxOf(motion.rustLevel, motion.frostLevel) * 0.42f,
                 batteryCharging = motion.batteryCharging,
@@ -589,6 +708,7 @@ fun GhostEyePreview(
                 thermalStress = motion.thermalStress,
                 thermalJitterX = motion.thermalJitterX,
                 thermalJitterY = motion.thermalJitterY,
+                flashlightLevel = motion.flashlightLevel,
             )
             shell.drawForeground(
                 native, center, radius, paint,

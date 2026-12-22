@@ -1,5 +1,10 @@
 package com.gocalsd.eyesUpLive
 
+import com.gocalsd.eyesUpLive.settings.AppVersion
+import com.gocalsd.eyesUpLive.settings.GitHubRelease
+import com.gocalsd.eyesUpLive.settings.OtaUpdater
+import com.gocalsd.eyesUpLive.settings.UpdateCheckOutcome
+import com.gocalsd.eyesUpLive.settings.VersionRelation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -81,13 +86,15 @@ class OtaUpdaterTest {
                     "name": "checksums.txt",
                     "browser_download_url": "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/download/v1.2.0/checksums.txt",
                     "size": 256,
-                    "content_type": "text/plain"
+                    "content_type": "text/plain",
+                    "download_count": 15
                   },
                   {
                     "name": "EyesUpLive-v1.2.0-release.apk",
                     "browser_download_url": "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/download/v1.2.0/EyesUpLive-v1.2.0-release.apk",
                     "size": 8388608,
-                    "content_type": "application/vnd.android.package-archive"
+                    "content_type": "application/vnd.android.package-archive",
+                    "download_count": 142
                   }
                 ]
               },
@@ -113,6 +120,8 @@ class OtaUpdaterTest {
         assertEquals("Added OTA updater.\nImproved shader glow.", latest.body)
         assertEquals("EyesUpLive-v1.2.0-release.apk", latest.apkAsset?.name)
         assertEquals(8388608L, latest.apkAsset?.sizeBytes)
+        assertEquals(142L, latest.apkAsset?.downloadCount)
+        assertEquals(142L, latest.totalDownloadCount)
 
         val older = releases[1]
         assertEquals("v1.0.0", older.displayTitle)
@@ -234,5 +243,47 @@ class OtaUpdaterTest {
         assertEquals("", OtaUpdater.formatPublishedDate(""))
         assertEquals("512 KB", OtaUpdater.formatByteSize(512L * 1024L))
         assertEquals("8.0 MB", OtaUpdater.formatByteSize(8L * 1024L * 1024L))
+        assertEquals("0", OtaUpdater.formatCount(0L))
+        assertEquals("1,284", OtaUpdater.formatCount(1284L))
+    }
+
+    @Test
+    fun findReleaseForVersion_andSingleReleaseJson_resolveCurrentReleaseDownloads() {
+        val singlePayload = """
+            {
+              "tag_name": "v1.02",
+              "name": "Eyes Up Live 1.02",
+              "body": "",
+              "html_url": "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/tag/v1.02",
+              "published_at": "2026-12-22T15:00:00Z",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "EyesUpLive-v1.02-release.apk",
+                  "browser_download_url": "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/download/v1.02/EyesUpLive-v1.02-release.apk",
+                  "size": 7000000,
+                  "content_type": "application/vnd.android.package-archive",
+                  "download_count": 321
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = OtaUpdater.parseSingleReleaseJson(singlePayload)
+        assertEquals(321L, parsed.totalDownloadCount)
+
+        val matched = OtaUpdater.findReleaseForVersion(listOf(parsed), "1.02")
+        assertNotNull(matched)
+        assertEquals("v1.02", matched?.tagName)
+        assertEquals(321L, matched?.totalDownloadCount)
+
+        val outcome = OtaUpdater.evaluateReleases(
+            releases = listOf(parsed),
+            currentVersionName = "1.02",
+            includePrereleases = false,
+        )
+        assertTrue(outcome is UpdateCheckOutcome.UpToDate)
+        assertEquals(321L, outcome.currentRelease?.totalDownloadCount)
     }
 }

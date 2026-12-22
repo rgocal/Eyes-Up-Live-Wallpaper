@@ -1,6 +1,15 @@
 package com.gocalsd.eyesUpLive
 
 import android.os.BatteryManager
+import com.gocalsd.eyesUpLive.listeners.BatteryState
+import com.gocalsd.eyesUpLive.listeners.DeviceThermalState
+import com.gocalsd.eyesUpLive.listeners.FlashlightState
+import com.gocalsd.eyesUpLive.retina.EyeMotion
+import com.gocalsd.eyesUpLive.retina.FloraParticleKind
+import com.gocalsd.eyesUpLive.retina.FrostParticleKind
+import com.gocalsd.eyesUpLive.retina.SolarParticleKind
+import com.gocalsd.eyesUpLive.settings.GhostShellStyle
+import com.gocalsd.eyesUpLive.settings.ShellEffect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -867,5 +876,112 @@ class EyeMotionTest {
         }
 
         assertEquals(0f, motion.chargingSurgeFlare, 0.0001f)
+    }
+
+    @Test
+    fun sphereShellStyleSpawnsScorchesInsideCircularBoundsAndClearsOnSwap() {
+        val motion = EyeMotion(Random(77))
+        motion.advance(0L, shellEffect = ShellEffect.SOLAR, shellStyle = GhostShellStyle.SPHERE)
+
+        var now = 0L
+        var sawSphereScorches = false
+        repeat(60) {
+            now += 50L
+            motion.advance(now, shellEffect = ShellEffect.SOLAR, shellStyle = GhostShellStyle.SPHERE)
+            if (motion.scorchMarks.isNotEmpty()) {
+                sawSphereScorches = true
+                for (mark in motion.scorchMarks) {
+                    val dist = hypot(mark.x, mark.y)
+                    assertTrue("Scorch mark outside sphere radius ($dist)", dist <= 3.05f)
+                }
+            }
+        }
+        assertTrue("Expected sphere scorch marks to spawn", sawSphereScorches)
+
+        // Swapping shell style clears previous shell's scorch coordinates cleanly
+        motion.advance(now + 50L, shellEffect = ShellEffect.SOLAR, shellStyle = GhostShellStyle.CLASSIC)
+        assertTrue("Expected scorch marks to reset when swapping shell style", motion.scorchMarks.isEmpty())
+    }
+
+    @Test
+    fun sphereSolarEmitsFlamesFromOpenSides() {
+        val motion = EyeMotion(Random(91))
+        var sawRightSidePlume = false
+        var sawLeftSidePlume = false
+        var now = 0L
+        repeat(80) {
+            now += 50L
+            motion.advance(now, shellEffect = ShellEffect.SOLAR, shellStyle = GhostShellStyle.SPHERE)
+            for (particle in motion.solarParticles) {
+                if (particle.kind == SolarParticleKind.TOP_PLUME || particle.kind == SolarParticleKind.FLAME) {
+                    if (particle.x > 1.9f && particle.vx > 0.5f && kotlin.math.abs(particle.y) < 1.2f) {
+                        sawRightSidePlume = true
+                    }
+                    if (particle.x < -1.9f && particle.vx < -0.5f && kotlin.math.abs(particle.y) < 1.2f) {
+                        sawLeftSidePlume = true
+                    }
+                }
+            }
+        }
+        assertTrue("Expected solar flame plumes emerging from open right side", sawRightSidePlume)
+        assertTrue("Expected solar flame plumes emerging from open left side", sawLeftSidePlume)
+    }
+
+    @Test
+    fun flashlightStateAggregatesMultipleCamerasAndStrengthLevels() {
+        val offState = FlashlightState.fromActiveTorches(mapOf("0" to false, "1" to false))
+        assertFalse(offState.isOn)
+        assertEquals(0f, offState.effectiveLevel, 0.0001f)
+
+        val dimState = FlashlightState.fromActiveTorches(
+            torchStates = mapOf("0" to true, "1" to false),
+            torchStrengths = mapOf("0" to 0.25f, "1" to 1f),
+        )
+        assertTrue(dimState.isOn)
+        assertEquals(0.25f, dimState.strengthFraction, 0.0001f)
+        assertEquals(0.685f, dimState.effectiveLevel, 0.001f)
+
+        val multiActive = FlashlightState.fromActiveTorches(
+            torchStates = mapOf("0" to true, "1" to true),
+            torchStrengths = mapOf("0" to 0.30f, "1" to 0.90f),
+        )
+        assertTrue(multiActive.isOn)
+        assertEquals(0.90f, multiActive.strengthFraction, 0.0001f)
+        assertTrue(multiActive.effectiveLevel > dimState.effectiveLevel)
+    }
+
+    @Test
+    fun flashlightFlaresShellHoldsSteadyEyeAndDecaysWhenOff() {
+        val motion = EyeMotion(Random(7))
+        motion.advance(0L)
+        assertEquals(0f, motion.flashlightLevel, 0.0001f)
+
+        motion.onFlashlightChanged(FlashlightState(isOn = true, strengthFraction = 1f))
+        var now = 0L
+        repeat(150) {
+            now += 33L
+            motion.advance(now)
+            assertEquals("Expected blink to stay open while flashlight is active", 0f, motion.blink, 0.0001f)
+        }
+        assertTrue("Expected flashlightLevel near 1.0, was ${motion.flashlightLevel}", motion.flashlightLevel > 0.95f)
+        assertTrue("Expected shell flare near 0.92, was ${motion.flare}", motion.flare > 0.85f)
+        assertEquals("Expected rear shell spin to stay steady when flashlight is on without gyro motion", 0f, motion.backgroundSpin, 0.0001f)
+
+        // Dimmer torch strength scales flashlightLevel smoothly
+        motion.onFlashlightChanged(FlashlightState(isOn = true, strengthFraction = 0.20f))
+        repeat(60) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertTrue("Expected dimmer torch strength to lower flashlightLevel (${motion.flashlightLevel})", motion.flashlightLevel in 0.60f..0.75f)
+
+        // Turning off settles both flashlightLevel and flare cleanly
+        motion.onFlashlightChanged(FlashlightState(isOn = false))
+        repeat(90) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertTrue("Expected flashlightLevel to decay to rest (${motion.flashlightLevel})", motion.flashlightLevel < 0.01f)
+        assertTrue("Expected shell flare to decay to rest (${motion.flare})", motion.flare < 0.01f)
     }
 }

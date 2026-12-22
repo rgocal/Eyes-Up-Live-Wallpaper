@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.wallpaper
 
 import android.app.WallpaperManager
 import android.content.Context
@@ -20,6 +20,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/**
+ * Pixel-space crop rectangle computed by [CustomBackgroundManager.computeCenterCropBounds] to
+ * center-crop a source background bitmap to a target viewport aspect ratio.
+ */
 internal data class CropBounds(
     val left: Int,
     val top: Int,
@@ -27,6 +31,23 @@ internal data class CropBounds(
     val bottom: Int,
 )
 
+/**
+ * Storage, image decoding, center-crop drawing, and blur pipeline for user-selected wallpaper
+ * backgrounds.
+ *
+ * ### Internal Mechanics
+ * - **Safe Import**: [importFromUri] decodes with EXIF orientation normalization (via `ImageDecoder`
+ *   on API 28+ or `BitmapFactory` + `ExifInterface` on older APIs), caps dimensions at
+ *   [MAX_STORED_DIMENSION], and atomically writes `custom_background.jpg` inside app-private
+ *   `filesDir`.
+ * - **Blur Pipeline**: [loadPreparedBitmap] scales down to [MAX_BLUR_WORK_DIMENSION] when blur is
+ *   active and executes [blurPixels] — a 3-pass separable sliding-window box blur approximating a
+ *   Gaussian blur in `O(width * height)` time independent of radius.
+ * - **Wallpaper & Material You Integration**: [drawCenterCropped] fills arbitrary viewports for both
+ *   [com.gocalsd.eyesUpLive.GhostEyePreview] and [GhostWallpaperService]; [applyAsSystemWallpaper]
+ *   pushes a static bitmap copy to `WallpaperManager` (lock-only when [isEyesUpLiveActive] is
+ *   true) so system Material You theming updates alongside the live wallpaper.
+ */
 internal object CustomBackgroundManager {
     private const val BACKGROUND_FILE_NAME = "custom_background.jpg"
     private const val MAX_STORED_DIMENSION = 2048

@@ -1,5 +1,10 @@
 package com.gocalsd.eyesUpLive
 
+import com.gocalsd.eyesUpLive.settings.GhostSettings
+import com.gocalsd.eyesUpLive.settings.GhostSize
+import com.gocalsd.eyesUpLive.wallpaper.CropBounds
+import com.gocalsd.eyesUpLive.wallpaper.CustomBackgroundManager
+import com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

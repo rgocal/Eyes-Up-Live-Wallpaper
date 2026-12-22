@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.wallpaper
 
 import android.app.WallpaperColors
 import android.app.WallpaperManager
@@ -21,12 +21,39 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import androidx.annotation.RequiresApi
+import com.gocalsd.eyesUpLive.settings.GhostSettings
+import com.gocalsd.eyesUpLive.settings.GhostSettingsStore
+import com.gocalsd.eyesUpLive.settings.GhostShellStyle
+import com.gocalsd.eyesUpLive.listeners.BatteryState
+import com.gocalsd.eyesUpLive.listeners.BatteryStatusListener
+import com.gocalsd.eyesUpLive.listeners.DeviceThermalListener
+import com.gocalsd.eyesUpLive.listeners.FlashlightListener
+import com.gocalsd.eyesUpLive.listeners.GyroSensorListener
+import com.gocalsd.eyesUpLive.listeners.ScreenUnlockListener
+import com.gocalsd.eyesUpLive.retina.EyeMotion
+import com.gocalsd.eyesUpLive.retina.GhostEye
+import com.gocalsd.eyesUpLive.shell.GhostShell
+import com.gocalsd.eyesUpLive.shell.createGhostShell
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/**
+ * Android [WallpaperService] hosting the interactive EyesUpLive Ghost live wallpaper.
+ *
+ * Acts as the system-managed counterpart to [com.gocalsd.eyesUpLive.GhostEyePreview], creating an
+ * independent [GhostEngine] instance per active wallpaper or system picker preview surface.
+ *
+ * ### Communication Overview
+ * - Reads user preferences from the shared [GhostSettingsStore] singleton.
+ * - Subscribes to hardware/OS state via [GyroSensorListener], [BatteryStatusListener],
+ *   [DeviceThermalListener], [FlashlightListener], and [ScreenUnlockListener].
+ * - Advances simulation physics in [EyeMotion] and renders the three-pass layered pipeline
+ *   ([GhostShell.draw] -> [GhostEye.draw] -> [GhostShell.drawForeground]) onto a Choreographer-paced
+ *   hardware-accelerated [SurfaceHolder] canvas.
+ */
 class GhostWallpaperService : WallpaperService() {
     override fun onCreateEngine(): Engine = GhostEngine()
 
@@ -38,16 +65,33 @@ class GhostWallpaperService : WallpaperService() {
         internal fun shouldRenderFrame(frameTimeNanos: Long, lastRenderNanos: Long): Boolean {
             if (lastRenderNanos <= 0L) return true
             val delta = frameTimeNanos - lastRenderNanos
-            return delta < 0L || delta >= MIN_FRAME_INTERVAL_NANOS
+            return delta !in 0L..<MIN_FRAME_INTERVAL_NANOS
         }
     }
 
+    /**
+     * Per-surface wallpaper engine managing Choreographer frame scheduling, hardware listeners,
+     * async custom background loading, and layered Canvas rendering.
+     *
+     * ### Lifecycle & Pacing
+     * - Starts/stops sensor and system listeners in [onVisibilityChanged] and [onSurfaceDestroyed],
+     *   calling [EyeMotion.pause] when hidden so battery and sensors are conserved.
+     * - Schedules frames via [Choreographer] and gates actual draws with [shouldRenderFrame] using
+     *   [MIN_FRAME_INTERVAL_NANOS] (10 ms) to achieve clean integer VSYNC divisors across 60–144 Hz
+     *   displays.
+     * - Loads and blurs custom background bitmaps asynchronously on [backgroundExecutor] guarded by
+     *   [loadGeneration] to prevent stale results from overwriting newer selections.
+     * - Reports Material You wallpaper colors via [onComputeColors] from either the active custom
+     *   background or the configured eye/shell palette.
+     */
     private inner class GhostEngine : Engine() {
         private val handler = Handler(Looper.getMainLooper())
         private val choreographer = Choreographer.getInstance()
         private val backgroundExecutor = Executors.newSingleThreadExecutor()
         private val loadGeneration = AtomicInteger(0)
-        private val shell: GhostShell = ClassicGhostShell()
+        private val settingsStore = GhostSettingsStore.get(this@GhostWallpaperService)
+        private var activeShellStyle: GhostShellStyle = settingsStore.settings.value.shellStyle
+        private var shell: GhostShell = createGhostShell(activeShellStyle)
         private val ghostEye = GhostEye()
         private val motion = EyeMotion()
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -55,7 +99,6 @@ class GhostWallpaperService : WallpaperService() {
         private val gazePoint = PointF()
         private val bgSrcRect = Rect()
         private val bgDstRect = RectF()
-        private val settingsStore = GhostSettingsStore.get(this@GhostWallpaperService)
         private val gyroListener = GyroSensorListener(
             context = this@GhostWallpaperService,
             handler = handler,
@@ -69,6 +112,17 @@ class GhostWallpaperService : WallpaperService() {
         private val thermalListener = DeviceThermalListener(
             context = this@GhostWallpaperService,
             onThermalChanged = { state -> motion.onThermalChanged(state) },
+        )
+        private val flashlightListener = FlashlightListener(
+            context = this@GhostWallpaperService,
+            handler = handler,
+            onFlashlightChanged = { state ->
+                motion.onFlashlightChanged(state)
+                if (visible) {
+                    lastRenderedFrameNanos = 0L
+                    scheduleNextFrame()
+                }
+            },
         )
         private val unlockListener = ScreenUnlockListener(
             context = this@GhostWallpaperService,
@@ -175,12 +229,14 @@ class GhostWallpaperService : WallpaperService() {
                 gyroListener.start()
                 batteryListener.start()
                 thermalListener.start()
+                flashlightListener.start()
                 syncBackgroundIfNeeded(settingsStore.settings.value)
                 scheduleNextFrame()
             } else {
                 gyroListener.stop()
                 batteryListener.stop()
                 thermalListener.stop()
+                flashlightListener.stop()
                 motion.pause(SystemClock.uptimeMillis())
             }
         }
@@ -200,6 +256,7 @@ class GhostWallpaperService : WallpaperService() {
             gyroListener.stop()
             batteryListener.stop()
             thermalListener.stop()
+            flashlightListener.stop()
             motion.pause(SystemClock.uptimeMillis())
             super.onSurfaceDestroyed(holder)
         }
@@ -210,6 +267,7 @@ class GhostWallpaperService : WallpaperService() {
             gyroListener.stop()
             batteryListener.stop()
             thermalListener.stop()
+            flashlightListener.stop()
             unlockListener.stop()
             loadGeneration.incrementAndGet()
             backgroundExecutor.shutdownNow()
@@ -349,12 +407,17 @@ class GhostWallpaperService : WallpaperService() {
             val holder = surfaceHolder
             if (!holder.surface.isValid || width <= 0f || height <= 0f) return
             val settings = settingsStore.settings.value
+            if (settings.shellStyle != activeShellStyle) {
+                activeShellStyle = settings.shellStyle
+                shell = createGhostShell(activeShellStyle)
+            }
             syncBackgroundIfNeeded(settings)
             motion.advance(
                 SystemClock.uptimeMillis(),
                 eyeFocusEnabled = settings.eyeFocusFlareEnabled,
                 eyeStretchEnabled = settings.eyeStretchEnabled,
                 shellEffect = settings.shellEffect,
+                shellStyle = settings.shellStyle,
             )
 
             val canvas = lockBestCanvas(holder) ?: return
@@ -384,6 +447,16 @@ class GhostWallpaperService : WallpaperService() {
                 centerPoint.set(width / 2f, height / 2f)
                 gazePoint.set(motion.gazeX, motion.gazeY)
                 val activeEyeColor = if (motion.batteryCharging) BatteryState.CHARGING_EYE_COLOR else settings.eyeColor
+                val activeEyeFlare = maxOf(
+                    motion.eyeFlare,
+                    motion.reviveGlow * 0.85f,
+                    motion.surgeFlare * 0.92f,
+                    motion.chargingSurgeFlare * 0.96f,
+                    motion.cosmicFlare * 0.78f,
+                    motion.floraFlare * 0.45f,
+                    motion.solarFlare * 0.85f,
+                    motion.flashlightLevel * 0.92f,
+                )
                 shell.draw(
                     canvas, centerPoint, radius, paint,
                     motion.phase, motion.shellPhase,
@@ -405,6 +478,11 @@ class GhostWallpaperService : WallpaperService() {
                     solarFlare = motion.solarFlare,
                     scorchMarks = motion.scorchMarks,
                     solarParticles = motion.solarParticles,
+                    eyeEffect = settings.eyeEffect,
+                    eyeEffectColor = settings.eyeEffectColor,
+                    eyeFlare = activeEyeFlare,
+                    eyeFlicker = motion.eyeFlicker,
+                    flashlightLevel = motion.flashlightLevel,
                 )
                 ghostEye.draw(
                     canvas, centerPoint, radius, paint,
@@ -414,15 +492,7 @@ class GhostWallpaperService : WallpaperService() {
                     eyeEffect = settings.eyeEffect,
                     eyeEffectColor = settings.eyeEffectColor,
                     focusScale = motion.eyeFocusScale,
-                    eyeFlare = maxOf(
-                        motion.eyeFlare,
-                        motion.reviveGlow * 0.85f,
-                        motion.surgeFlare * 0.92f,
-                        motion.chargingSurgeFlare * 0.96f,
-                        motion.cosmicFlare * 0.78f,
-                        motion.floraFlare * 0.45f,
-                        motion.solarFlare * 0.85f,
-                    ),
+                    eyeFlare = activeEyeFlare,
                     retinaStretch = motion.retinaStretch,
                     vitality = 1f - maxOf(motion.rustLevel, motion.frostLevel) * 0.42f,
                     batteryCharging = motion.batteryCharging,
@@ -436,6 +506,7 @@ class GhostWallpaperService : WallpaperService() {
                     thermalStress = motion.thermalStress,
                     thermalJitterX = motion.thermalJitterX,
                     thermalJitterY = motion.thermalJitterY,
+                    flashlightLevel = motion.flashlightLevel,
                 )
                 shell.drawForeground(
                     canvas, centerPoint, radius, paint,

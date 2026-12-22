@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.listeners
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -9,6 +9,16 @@ import androidx.core.content.ContextCompat
 
 /**
  * Listens for [Intent.ACTION_USER_PRESENT] broadcasts fired when the user unlocks the device.
+ *
+ * ### Internal Mechanics
+ * - Registers an unexported `BroadcastReceiver` for `ACTION_USER_PRESENT` via [start] and safely
+ *   unregisters it in [stop].
+ *
+ * ### Inter-Class Communication
+ * - Used exclusively by non-preview instances of
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService] to trigger
+ *   [com.gocalsd.eyesUpLive.retina.EyeMotion.onUnlock] when
+ *   [com.gocalsd.eyesUpLive.settings.GhostSettings.unlockFlareEnabled] is active.
  */
 internal class ScreenUnlockListener(
     context: Context,

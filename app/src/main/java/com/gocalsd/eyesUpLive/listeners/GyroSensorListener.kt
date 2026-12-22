@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.listeners
 
 import android.content.Context
 import android.hardware.Sensor
@@ -10,6 +10,23 @@ import android.os.SystemClock
 import kotlin.math.abs
 import kotlin.math.sqrt
 
+/**
+ * Hardware motion listener combining gyroscope angular velocity and accelerometer impulse
+ * detection to wake, look around, and trigger Ghost shell shake/frost-shatter reactions.
+ *
+ * ### Internal Mechanics
+ * - Registers `Sensor.TYPE_GYROSCOPE` and (when [onShake] is supplied) `Sensor.TYPE_ACCELEROMETER`
+ *   at `SensorManager.SENSOR_DELAY_GAME`.
+ * - Computes total angular speed from gyroscope axes for [onMovement], and detects sharp shakes
+ *   either from high angular rotation (> [GYRO_SHAKE_THRESHOLD]) or high-pass-filtered linear
+ *   acceleration spikes (> [ACCEL_SHAKE_THRESHOLD]) relative to [gravityFiltered].
+ *
+ * ### Inter-Class Communication
+ * - Managed by [com.gocalsd.eyesUpLive.MainActivity] (`GhostEyePreview`) and
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService].
+ * - Connects to [com.gocalsd.eyesUpLive.retina.EyeMotion.onGyroscope] and
+ *   [com.gocalsd.eyesUpLive.retina.EyeMotion.onShake] to drive eye flare and frost break-off.
+ */
 internal class GyroSensorListener(
     context: Context,
     private val handler: Handler? = null,

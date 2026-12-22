@@ -1,4 +1,4 @@
-package com.gocalsd.eyesUpLive
+package com.gocalsd.eyesUpLive.listeners
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,6 +12,10 @@ import androidx.core.content.ContextCompat
 /**
  * Snapshot of the device's internal thermal state derived from
  * [BatteryManager.EXTRA_TEMPERATURE] and (on API 29+) [PowerManager.getCurrentThermalStatus].
+ *
+ * Drives both heat-stress warnings in [com.gocalsd.eyesUpLive.retina.EyeMotion] and adaptive
+ * frost accumulation/melting curves in
+ * [com.gocalsd.eyesUpLive.shellEffects.FrostShellEffect].
  */
 data class DeviceThermalState(
     val temperatureC: Float = DEFAULT_TEMPERATURE_C,
@@ -141,6 +145,23 @@ data class DeviceThermalState(
     }
 }
 
+/**
+ * Monitors device internal battery temperature and OS thermal throttling state, emitting
+ * deduplicated [DeviceThermalState] snapshots.
+ *
+ * ### Internal Mechanics
+ * - Reads [BatteryManager.EXTRA_TEMPERATURE] from `ACTION_BATTERY_CHANGED` (plus an initial
+ *   sticky lookup in [start]) and combines it with `PowerManager.OnThermalStatusChangedListener`
+ *   on Android 10 (API 29) and newer.
+ * - Filters redundant callbacks by comparing [lastBatteryTempTenths] and [lastThermalStatus]
+ *   before invoking [dispatchState].
+ *
+ * ### Inter-Class Communication
+ * - Lifecycle-managed by [com.gocalsd.eyesUpLive.MainActivity] (`GhostEyePreview`) and
+ *   [com.gocalsd.eyesUpLive.wallpaper.GhostWallpaperService].
+ * - Emits updates to [com.gocalsd.eyesUpLive.retina.EyeMotion.onThermalChanged], which in turn
+ *   modulates eye overheat visuals and frost crystal growth/shatter behavior.
+ */
 internal class DeviceThermalListener(
     context: Context,
     private val onThermalChanged: (DeviceThermalState) -> Unit,

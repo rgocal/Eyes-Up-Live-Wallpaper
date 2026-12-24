@@ -1,6 +1,10 @@
 # Eyes-Up-Live-Wallpaper
 
-![App Screenshot](preview-one.png)
+[![Download Latest APK](https://img.shields.io/github/downloads/rgocal/Eyes-Up-Live-Wallpaper/latest/total.svg?style=for-the-badge&label=Download%20Latest%20APK&logo=android&logoColor=white&color=2ea44f)](https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/latest/download/app-release.apk)
+
+<p align="center">
+  <img src="preview-one.png" alt="App Screenshot" width="300" />
+</p>
 
 Have a ghost companion on your android home screen. Inspired by Ghost in Bungie's Destiny, this little guy reacts to device movement, Launcher screen touch and reacts to some of your device live specs. Built out of Kotlin Jetpack Compose.
 
@@ -10,5 +14,8 @@ Let's take a moment to understand that it's clear the open-source license applie
 
 If you want to support me in anyway, support one of my other projects or follow me on social media. I could use a new viewer on twitch also! 
 
-![App Screenshot](preview_two.png)
-![App Screenshot](preview_three.png)
+<p align="center">
+  <img src="preview_two.png" alt="App Screenshot" width="260" />
+  &nbsp;&nbsp;
+  <img src="preview_three.png" alt="App Screenshot" width="260" />
+</p>

@@ -13,9 +13,9 @@ import androidx.core.content.ContextCompat
  * Snapshot of the device's internal thermal state derived from
  * [BatteryManager.EXTRA_TEMPERATURE] and (on API 29+) [PowerManager.getCurrentThermalStatus].
  *
- * Drives both heat-stress warnings in [com.gocalsd.eyesUpLive.retina.EyeMotion] and adaptive
- * frost accumulation/melting curves in
- * [com.gocalsd.eyesUpLive.shellEffects.FrostShellEffect].
+ * Drives heat-stress warnings in [com.gocalsd.eyesUpLive.retina.EyeMotion], adaptive frost
+ * accumulation/melting curves in [com.gocalsd.eyesUpLive.shellEffects.FrostShellEffect], and
+ * thermal overdrive scaling for [com.gocalsd.eyesUpLive.shellEffects.SolarShellEffect].
  */
 data class DeviceThermalState(
     val temperatureC: Float = DEFAULT_TEMPERATURE_C,
@@ -88,6 +88,22 @@ data class DeviceThermalState(
             return MIN_SELF_BREAK_RATE + normalized * (MAX_SELF_BREAK_RATE - MIN_SELF_BREAK_RATE)
         }
 
+    /**
+     * Emission-rate multiplier (`1.0f..2.45f`) applied to Solar Flames particles, plumes, smoke,
+     * and scorch frequency as internal heat rises above average. Remains `1.0f` at cool or normal
+     * temperatures.
+     */
+    val solarSpawnMultiplier: Float
+        get() = solarSpawnMultiplierForStress(heatStress)
+
+    /**
+     * Sustained ambient `solarFlare` floor (`0f..0.78f`) driven by above-average internal device
+     * temperature so Solar Flames roar taller, brighter, and hotter automatically when the device
+     * heats up (while shaking can still spike to `1.0f` above this floor).
+     */
+    val solarThermalFlareFloor: Float
+        get() = solarFlareFloorForStress(heatStress)
+
     companion object {
         const val THERMAL_STATUS_NONE = 0
         const val THERMAL_STATUS_LIGHT = 1
@@ -115,6 +131,25 @@ data class DeviceThermalState(
         private const val FROST_BLOCK_STRESS = 0.25f
         private const val MIN_SELF_BREAK_RATE = 0.055f
         private const val MAX_SELF_BREAK_RATE = 0.48f
+        private const val SOLAR_BOOST_START_STRESS = 0.04f
+        private const val MAX_SOLAR_SPAWN_MULTIPLIER = 2.45f
+        private const val MAX_SOLAR_THERMAL_FLARE_FLOOR = 0.78f
+
+        fun solarSpawnMultiplierForStress(stress: Float): Float {
+            val clamped = stress.coerceIn(0f, 1f)
+            if (clamped <= SOLAR_BOOST_START_STRESS) return 1f
+            val normalized = ((clamped - SOLAR_BOOST_START_STRESS) / (1f - SOLAR_BOOST_START_STRESS))
+                .coerceIn(0f, 1f)
+            return 1f + normalized * (MAX_SOLAR_SPAWN_MULTIPLIER - 1f)
+        }
+
+        fun solarFlareFloorForStress(stress: Float): Float {
+            val clamped = stress.coerceIn(0f, 1f)
+            if (clamped <= SOLAR_BOOST_START_STRESS) return 0f
+            val normalized = ((clamped - SOLAR_BOOST_START_STRESS) / (1f - SOLAR_BOOST_START_STRESS))
+                .coerceIn(0f, 1f)
+            return normalized * MAX_SOLAR_THERMAL_FLARE_FLOOR
+        }
 
         fun fromRaw(
             batteryTempTenthsC: Int?,

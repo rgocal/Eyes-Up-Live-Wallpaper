@@ -1,11 +1,11 @@
-package com.gocalsd.eyesUpLive.shell
+package com.gocalsd.eyesUpLive.shell.motion
 
 import kotlin.math.PI
 import kotlin.math.sin
 
 /**
  * Per-plate displacement offsets computed from [com.gocalsd.eyesUpLive.retina.EyeMotion.shellPhase]
- * for [ClassicGhostShell].
+ * for [com.gocalsd.eyesUpLive.shell.ClassicGhostShell].
  *
  * [top] and [bottom] fold inward along the vertical diamond axis, while [left] and [right] breathe
  * and periodically flare outward along the horizontal axis.

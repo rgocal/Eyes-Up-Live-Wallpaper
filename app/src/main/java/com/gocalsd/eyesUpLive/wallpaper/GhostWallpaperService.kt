@@ -29,7 +29,9 @@ import com.gocalsd.eyesUpLive.listeners.BatteryStatusListener
 import com.gocalsd.eyesUpLive.listeners.DeviceThermalListener
 import com.gocalsd.eyesUpLive.listeners.FlashlightListener
 import com.gocalsd.eyesUpLive.listeners.GyroSensorListener
+import com.gocalsd.eyesUpLive.listeners.NotificationAlertHub
 import com.gocalsd.eyesUpLive.listeners.ScreenUnlockListener
+import com.gocalsd.eyesUpLive.listeners.SensorGazeListener
 import com.gocalsd.eyesUpLive.retina.EyeMotion
 import com.gocalsd.eyesUpLive.retina.GhostEye
 import com.gocalsd.eyesUpLive.shell.GhostShell
@@ -105,6 +107,11 @@ class GhostWallpaperService : WallpaperService() {
             onMovement = { speed, now -> motion.onGyroscope(speed, now) },
             onShake = { intensity, now -> motion.onShake(intensity, now) },
         )
+        private val sensorGazeListener = SensorGazeListener(
+            context = this@GhostWallpaperService,
+            handler = handler,
+            onGazeSample = { sample -> motion.onSensorGaze(sample) },
+        )
         private val batteryListener = BatteryStatusListener(
             context = this@GhostWallpaperService,
             onBatteryChanged = { state -> motion.onBatteryChanged(state) },
@@ -142,6 +149,9 @@ class GhostWallpaperService : WallpaperService() {
         private var visible = false
         private var frameCallbackPosted = false
         private var lastRenderedFrameNanos = 0L
+        private var sensorGazeRunning = false
+        private var lastSyncedNotificationAlertsEnabled = false
+        private var lastConsumedNotificationSeq = NotificationAlertHub.alertState.value.arrivalSequence
 
         private var atmosphereShader: RadialGradient? = null
         private var scrimShader: RadialGradient? = null
@@ -230,13 +240,17 @@ class GhostWallpaperService : WallpaperService() {
                 batteryListener.start()
                 thermalListener.start()
                 flashlightListener.start()
-                syncBackgroundIfNeeded(settingsStore.settings.value)
+                val settings = settingsStore.settings.value
+                syncBackgroundIfNeeded(settings)
+                syncSensorGaze(settings)
+                syncNotificationAlerts(settings)
                 scheduleNextFrame()
             } else {
                 gyroListener.stop()
                 batteryListener.stop()
                 thermalListener.stop()
                 flashlightListener.stop()
+                stopSensorGaze()
                 motion.pause(SystemClock.uptimeMillis())
             }
         }
@@ -257,6 +271,7 @@ class GhostWallpaperService : WallpaperService() {
             batteryListener.stop()
             thermalListener.stop()
             flashlightListener.stop()
+            stopSensorGaze()
             motion.pause(SystemClock.uptimeMillis())
             super.onSurfaceDestroyed(holder)
         }
@@ -269,12 +284,54 @@ class GhostWallpaperService : WallpaperService() {
             thermalListener.stop()
             flashlightListener.stop()
             unlockListener.stop()
+            stopSensorGaze()
             loadGeneration.incrementAndGet()
             backgroundExecutor.shutdownNow()
             backgroundBitmap = null
             atmosphereShader = null
             scrimShader = null
             super.onDestroy()
+        }
+
+        private fun syncSensorGaze(settings: GhostSettings) {
+            val shouldRun = visible && settings.eyeTrackingEnabled
+            if (shouldRun == sensorGazeRunning) return
+            sensorGazeRunning = shouldRun
+            if (shouldRun) {
+                sensorGazeListener.start()
+            } else {
+                sensorGazeListener.stop()
+                motion.clearEyeTracking()
+            }
+        }
+
+        private fun stopSensorGaze() {
+            if (sensorGazeRunning) {
+                sensorGazeRunning = false
+                sensorGazeListener.stop()
+            }
+            motion.clearEyeTracking()
+        }
+
+        private fun syncNotificationAlerts(settings: GhostSettings) {
+            if (!settings.notificationAlertsEnabled) {
+                if (lastSyncedNotificationAlertsEnabled) {
+                    lastSyncedNotificationAlertsEnabled = false
+                    NotificationAlertHub.syncListenerState(this@GhostWallpaperService, enabled = false)
+                }
+                motion.clearNotifications()
+                return
+            }
+            if (!lastSyncedNotificationAlertsEnabled) {
+                lastSyncedNotificationAlertsEnabled = true
+                NotificationAlertHub.syncListenerState(this@GhostWallpaperService, enabled = true)
+            }
+            val alertState = NotificationAlertHub.alertState.value
+            motion.onNotificationState(alertState.unreadCount)
+            if (alertState.arrivalSequence > lastConsumedNotificationSeq) {
+                lastConsumedNotificationSeq = alertState.arrivalSequence
+                motion.onNotificationArrived(alertState.lastArrivalUptimeMs)
+            }
         }
 
         override fun onTouchEvent(event: MotionEvent) {
@@ -412,12 +469,15 @@ class GhostWallpaperService : WallpaperService() {
                 shell = createGhostShell(activeShellStyle)
             }
             syncBackgroundIfNeeded(settings)
+            syncSensorGaze(settings)
+            syncNotificationAlerts(settings)
             motion.advance(
                 SystemClock.uptimeMillis(),
                 eyeFocusEnabled = settings.eyeFocusFlareEnabled,
                 eyeStretchEnabled = settings.eyeStretchEnabled,
                 shellEffect = settings.shellEffect,
                 shellStyle = settings.shellStyle,
+                ghostGender = settings.ghostGender,
             )
 
             val canvas = lockBestCanvas(holder) ?: return
@@ -447,17 +507,15 @@ class GhostWallpaperService : WallpaperService() {
                 centerPoint.set(width / 2f, height / 2f)
                 gazePoint.set(motion.gazeX, motion.gazeY)
                 val activeEyeColor = if (motion.batteryCharging) BatteryState.CHARGING_EYE_COLOR else settings.eyeColor
-                val activeEyeFlare = maxOf(
-                    motion.eyeFlare,
-                    motion.reviveGlow * 0.85f,
-                    motion.surgeFlare * 0.92f,
-                    motion.chargingSurgeFlare * 0.96f,
-                    motion.cosmicFlare * 0.78f,
-                    motion.floraFlare * 0.45f,
-                    motion.solarFlare * 0.85f,
-                    motion.flashlightLevel * 0.92f,
-                )
-                shell.draw(
+                val activeEyeFlare = motion.activeEyeFlare
+                val tiltDeg = motion.expressionTiltDeg
+                val hasTilt = kotlin.math.abs(tiltDeg) > 0.01f
+                if (hasTilt) {
+                    canvas.save()
+                    canvas.rotate(tiltDeg, centerPoint.x, centerPoint.y)
+                }
+                try {
+                    shell.draw(
                     canvas, centerPoint, radius, paint,
                     motion.phase, motion.shellPhase,
                     motion.flare, motion.backgroundSpin,
@@ -507,6 +565,11 @@ class GhostWallpaperService : WallpaperService() {
                     thermalJitterX = motion.thermalJitterX,
                     thermalJitterY = motion.thermalJitterY,
                     flashlightLevel = motion.flashlightLevel,
+                    notificationBeaconLevel = motion.notificationBeaconLevel,
+                    notificationAlertFlare = motion.notificationAlertFlare,
+                    notificationPingProgress = motion.notificationPingProgress,
+                    ghostGender = settings.ghostGender,
+                    irisRotationDeg = motion.irisFiligreeRotationDeg - tiltDeg,
                 )
                 shell.drawForeground(
                     canvas, centerPoint, radius, paint,
@@ -535,6 +598,11 @@ class GhostWallpaperService : WallpaperService() {
                     scorchMarks = motion.scorchMarks,
                     solarParticles = motion.solarParticles,
                 )
+                } finally {
+                    if (hasTilt) {
+                        canvas.restore()
+                    }
+                }
             } finally {
                 holder.unlockCanvasAndPost(canvas)
             }

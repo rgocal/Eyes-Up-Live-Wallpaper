@@ -233,6 +233,17 @@ sealed interface CurrentReleaseInfo {
 }
 
 /**
+ * Share-sheet payload describing the best available download URL (direct APK asset when
+ * available, otherwise release page) for sharing Eyes Up Live with a friend.
+ */
+data class ShareReleasePayload(
+    val subject: String,
+    val message: String,
+    val downloadUrl: String,
+    val isDirectApk: Boolean,
+)
+
+/**
  * Result of an update check against GitHub Releases, carrying both the update evaluation and any
  * matched [currentRelease] metadata discovered in the same response.
  */
@@ -521,7 +532,54 @@ object OtaUpdater {
         "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/tags/"
     const val RELEASES_PAGE_URL: String =
         "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
+    const val LATEST_RELEASE_PAGE_URL: String =
+        "$RELEASES_PAGE_URL/latest"
     const val AUTO_CHECK_INTERVAL_MS: Long = 6L * 60L * 60L * 1000L
+
+    /**
+     * Resolves the best release download link for the Android share sheet:
+     * 1. Direct APK download URL for the currently installed release when published on GitHub.
+     * 2. Direct APK download URL for the latest published release if the installed build is local
+     *    or not yet published.
+     * 3. Release page fallback (`htmlUrl` or [LATEST_RELEASE_PAGE_URL]) if no APK asset is known.
+     */
+    fun buildShareReleasePayload(
+        currentVersionName: String,
+        currentReleaseInfo: CurrentReleaseInfo,
+        outcome: UpdateCheckOutcome?,
+    ): ShareReleasePayload {
+        val currentRelease = (currentReleaseInfo as? CurrentReleaseInfo.Loaded)?.release
+            ?: outcome?.currentRelease
+        val fallbackRelease = when (outcome) {
+            is UpdateCheckOutcome.UpdateAvailable -> outcome.latestRelease
+            is UpdateCheckOutcome.UpToDate -> outcome.latestRelease
+            else -> outcome?.recentReleases?.firstOrNull()
+        }
+        val targetRelease = currentRelease ?: fallbackRelease
+        val apkUrl = targetRelease?.apkAsset?.downloadUrl?.takeIf { it.isNotBlank() }
+        val pageUrl = targetRelease?.htmlUrl?.takeIf { it.isNotBlank() } ?: LATEST_RELEASE_PAGE_URL
+        val downloadUrl = apkUrl ?: pageUrl
+        val isDirectApk = apkUrl != null
+        val versionLabel = when {
+            currentRelease != null -> "v${currentVersionName.trimStart('v', 'V')}"
+            targetRelease != null && targetRelease.tagName.isNotBlank() ->
+                "v${targetRelease.tagName.trimStart('v', 'V')}"
+            else -> ""
+        }
+        val title = if (versionLabel.isNotEmpty()) {
+            "Eyes Up Live ($versionLabel)"
+        } else {
+            "Eyes Up Live"
+        }
+        val linkPrefix = if (isDirectApk) "Direct APK download:" else "Download:"
+        val message = "Check out $title — an interactive Destiny Ghost live wallpaper!\n$linkPrefix $downloadUrl"
+        return ShareReleasePayload(
+            subject = title,
+            message = message,
+            downloadUrl = downloadUrl,
+            isDirectApk = isDirectApk,
+        )
+    }
 
     private val KEY_AUTO_CHECK = booleanPreferencesKey("auto_check_enabled")
     private val KEY_INCLUDE_PRERELEASES = booleanPreferencesKey("include_prereleases")

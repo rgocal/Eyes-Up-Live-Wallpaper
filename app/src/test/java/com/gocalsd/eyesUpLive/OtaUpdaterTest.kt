@@ -1,8 +1,10 @@
 package com.gocalsd.eyesUpLive
 
 import com.gocalsd.eyesUpLive.settings.AppVersion
+import com.gocalsd.eyesUpLive.settings.CurrentReleaseInfo
 import com.gocalsd.eyesUpLive.settings.GitHubRelease
 import com.gocalsd.eyesUpLive.settings.OtaUpdater
+import com.gocalsd.eyesUpLive.settings.ReleaseAsset
 import com.gocalsd.eyesUpLive.settings.UpdateCheckOutcome
 import com.gocalsd.eyesUpLive.settings.VersionRelation
 import org.junit.Assert.assertEquals
@@ -285,5 +287,79 @@ class OtaUpdaterTest {
         )
         assertTrue(outcome is UpdateCheckOutcome.UpToDate)
         assertEquals(321L, outcome.currentRelease?.totalDownloadCount)
+    }
+
+    @Test
+    fun buildShareReleasePayload_prefersCurrentReleaseDirectApkAndFallsBackGracefully() {
+        val currentApkUrl = "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/download/1.05/app-release.apk"
+        val olderApkUrl = "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/download/1.03/app-release.apk"
+        val currentRelease = GitHubRelease(
+            tagName = "1.05",
+            name = "1.05 Release",
+            body = "",
+            htmlUrl = "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/tag/1.05",
+            publishedAt = "2026-12-28T00:00:00Z",
+            isDraft = false,
+            isPrerelease = false,
+            parsedVersion = AppVersion.parseOrNull("1.05"),
+            assets = listOf(
+                ReleaseAsset(
+                    name = "app-release.apk",
+                    downloadUrl = currentApkUrl,
+                    sizeBytes = 8_000_000L,
+                    contentType = "application/vnd.android.package-archive",
+                ),
+            ),
+        )
+        val latestPublished = currentRelease.copy(
+            tagName = "1.03",
+            name = "1.03 Release",
+            htmlUrl = "https://github.com/rgocal/Eyes-Up-Live-Wallpaper/releases/tag/1.03",
+            parsedVersion = AppVersion.parseOrNull("1.03"),
+            assets = listOf(
+                ReleaseAsset(
+                    name = "app-release.apk",
+                    downloadUrl = olderApkUrl,
+                    sizeBytes = 7_500_000L,
+                    contentType = "application/vnd.android.package-archive",
+                ),
+            ),
+        )
+
+        // 1. Current release loaded with APK asset -> direct APK download URL
+        val directPayload = OtaUpdater.buildShareReleasePayload(
+            currentVersionName = "1.05",
+            currentReleaseInfo = CurrentReleaseInfo.Loaded(currentRelease),
+            outcome = null,
+        )
+        assertTrue(directPayload.isDirectApk)
+        assertEquals(currentApkUrl, directPayload.downloadUrl)
+        assertTrue(directPayload.message.contains(currentApkUrl))
+        assertEquals("Eyes Up Live (v1.05)", directPayload.subject)
+
+        // 2. Installed build not yet published -> falls back to latest published direct APK
+        val upToDateOutcome = OtaUpdater.evaluateReleases(
+            releases = listOf(latestPublished),
+            currentVersionName = "1.05",
+            includePrereleases = false,
+        )
+        val fallbackApkPayload = OtaUpdater.buildShareReleasePayload(
+            currentVersionName = "1.05",
+            currentReleaseInfo = CurrentReleaseInfo.NotFound,
+            outcome = upToDateOutcome,
+        )
+        assertTrue(fallbackApkPayload.isDirectApk)
+        assertEquals(olderApkUrl, fallbackApkPayload.downloadUrl)
+        assertEquals("Eyes Up Live (v1.03)", fallbackApkPayload.subject)
+
+        // 3. Offline / unchecked with no releases -> falls back to GitHub latest release page
+        val offlinePayload = OtaUpdater.buildShareReleasePayload(
+            currentVersionName = "1.05",
+            currentReleaseInfo = CurrentReleaseInfo.Unavailable,
+            outcome = null,
+        )
+        assertFalse(offlinePayload.isDirectApk)
+        assertEquals(OtaUpdater.LATEST_RELEASE_PAGE_URL, offlinePayload.downloadUrl)
+        assertTrue(offlinePayload.message.contains(OtaUpdater.LATEST_RELEASE_PAGE_URL))
     }
 }

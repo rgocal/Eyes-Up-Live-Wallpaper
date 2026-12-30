@@ -135,9 +135,10 @@ class SolarShellEffect {
             if (alpha <= 0.02f) continue
             val p = (particle.age / particle.duration).coerceIn(0f, 1f)
             val windDrift = (0.35f + 0.45f * p) * (0.6f + 0.6f * ShellEffectUtils.surgeHash(particle.seed, 1, 3))
-            val flutter = sin(particle.age * 16f + particle.seed) * particle.size * 0.32f
-            val h = particle.size * (2.55f + 0.85f * p) * (1f + 0.35f * solarFlare)
-            val w = particle.size * (0.95f - 0.25f * p)
+            val flutterFreq = 16f + 12f * solarFlare
+            val flutter = sin(particle.age * flutterFreq + particle.seed) * particle.size * (0.32f + 0.14f * solarFlare)
+            val h = particle.size * (2.55f + 0.85f * p) * (1f + 0.48f * solarFlare)
+            val w = particle.size * (0.95f - 0.25f * p) * (1f + 0.16f * solarFlare)
             canvas.withSave {
                 translate(particle.x, particle.y)
                 rotate(particle.angleDeg)
@@ -147,7 +148,7 @@ class SolarShellEffect {
                     height = h,
                     windBend = windDrift + flutter,
                     alphaScale = alpha,
-                    hotCoreFactor = (1f - p * 0.55f).coerceIn(0f, 1f),
+                    hotCoreFactor = (1f - p * 0.55f + 0.22f * solarFlare).coerceIn(0f, 1f),
                     seed = particle.seed,
                     age = particle.age,
                 )
@@ -259,9 +260,10 @@ class SolarShellEffect {
             val p = (particle.age / particle.duration).coerceIn(0f, 1f)
             val sideSign = if (particle.x >= 0f) 1f else -1f
             val windDrift = -sideSign * (0.24f + 0.36f * p) * (0.6f + 0.5f * ShellEffectUtils.surgeHash(particle.seed, 1, 3))
-            val flutter = sin(particle.age * 16f + particle.seed) * particle.size * 0.28f
-            val h = particle.size * (2.20f + 0.75f * p) * (0.75f + 0.35f * openFactor) * (1f + 0.35f * solarFlare)
-            val w = particle.size * (0.82f - 0.22f * p)
+            val flutterFreq = 16f + 12f * solarFlare
+            val flutter = sin(particle.age * flutterFreq + particle.seed) * particle.size * (0.28f + 0.14f * solarFlare)
+            val h = particle.size * (2.20f + 0.75f * p) * (0.75f + 0.35f * openFactor) * (1f + 0.48f * solarFlare)
+            val w = particle.size * (0.82f - 0.22f * p) * (1f + 0.16f * solarFlare)
             canvas.withSave {
                 translate(particle.x, particle.y)
                 rotate(particle.angleDeg)
@@ -271,7 +273,7 @@ class SolarShellEffect {
                     height = h,
                     windBend = windDrift + flutter,
                     alphaScale = alpha,
-                    hotCoreFactor = (1f - p * 0.55f).coerceIn(0f, 1f),
+                    hotCoreFactor = (1f - p * 0.55f + 0.22f * solarFlare).coerceIn(0f, 1f),
                     seed = particle.seed,
                     age = particle.age,
                 )
@@ -380,6 +382,118 @@ class SolarShellEffect {
         scorchMarks: List<ScorchMark>,
     ) {
         drawPlate(canvas, paint, quadrant, solarLevel, solarFlare, scorchMarks)
+    }
+
+    /**
+     * Generic heated-metal wash, scorch marks, and ember edge glow for any shell segment [segmentPath].
+     */
+    fun drawSegment(
+        canvas: Canvas,
+        paint: Paint,
+        segmentPath: Path,
+        solarLevel: Float,
+        solarFlare: Float,
+        scorchMarks: List<ScorchMark>,
+    ) {
+        drawPlate(canvas, paint, segmentPath, solarLevel, solarFlare, scorchMarks)
+    }
+
+    /**
+     * Renders hearth furnace glow, billowing crimson smoke haze, and directional fire plumes from an
+     * arbitrary list of [SolarVentSpec] apertures on any shell model.
+     */
+    fun drawSeamPlumes(
+        canvas: Canvas,
+        paint: Paint,
+        shimmer: Float,
+        solarLevel: Float,
+        solarFlare: Float,
+        vents: List<SolarVentSpec>,
+        solarParticles: List<SolarParticle>,
+    ) {
+        if (solarLevel <= 0.01f) return
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        paint.color = Color.WHITE
+        val phaseBase = shimmer * 2.0 * PI
+
+        for (particle in solarParticles) {
+            if (particle.kind != SolarParticleKind.SMOKE || (particle.seed and 3) == 0) continue
+            drawSmokePuff(canvas, paint, particle, alphaScale = solarLevel * 0.92f)
+        }
+
+        for ((vIdx, vent) in vents.withIndex()) {
+            val openFactor = vent.openFactor.coerceIn(0.18f, 1.4f)
+            val ventScale = (0.45f + 0.65f * openFactor) * (1f + 0.34f * solarFlare)
+            val rad = Math.toRadians(vent.outAngleDeg.toDouble())
+            val dirX = cos(rad).toFloat()
+            val dirY = sin(rad).toFloat()
+            val pulse = 0.5f + 0.5f * sin(phaseBase * 4.5 + vIdx * 1.4).toFloat()
+
+            val ventGlowR = 1.05f + 0.40f * openFactor + 0.28f * solarFlare
+            val ventGlowA = ((98f + 42f * pulse + 85f * solarFlare) * solarLevel * (0.55f + 0.45f * openFactor))
+                .toInt().coerceIn(0, 255)
+            paint.shader = RadialGradient(
+                vent.x + dirX * 0.25f,
+                vent.y + dirY * 0.25f,
+                ventGlowR,
+                intArrayOf(
+                    Color.argb(ventGlowA, 0xff, 0xa8, 0x42),
+                    Color.argb((ventGlowA * 0.55f).toInt(), 0xc4, 0x2c, 0x06),
+                    Color.argb(0, 0x3a, 0x08, 0x01),
+                ),
+                floatArrayOf(0.08f, 0.52f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawCircle(vent.x + dirX * 0.25f, vent.y + dirY * 0.25f, ventGlowR, paint)
+            paint.shader = null
+
+            val flutter = sin(phaseBase * 5.2 + vIdx * 2.1).toFloat()
+            val plumeLen = (1.24f + flutter * 0.14f) * ventScale
+            val plumeWidth = 0.42f * (0.72f + 0.38f * openFactor)
+            canvas.withSave {
+                translate(vent.x, vent.y)
+                rotate(vent.outAngleDeg + 90f + flutter * 5f)
+                drawRealisticFirePlume(
+                    this,
+                    paint,
+                    width = plumeWidth,
+                    height = plumeLen,
+                    windBend = vent.curlSign * (0.24f + 0.16f * openFactor),
+                    alphaScale = (solarLevel * (0.62f + 0.38f * openFactor)).coerceIn(0f, 1f),
+                    hotCoreFactor = (0.72f + 0.28f * solarFlare).coerceIn(0f, 1f),
+                    seed = 503 + vent.seedOffset + vIdx * 79,
+                    age = shimmer * 4f + vIdx * 0.35f,
+                )
+            }
+        }
+
+        for (particle in solarParticles) {
+            if (particle.kind != SolarParticleKind.TOP_PLUME) continue
+            val alpha = (particle.alpha * solarLevel).coerceIn(0f, 1f)
+            if (alpha <= 0.02f) continue
+            val p = (particle.age / particle.duration).coerceIn(0f, 1f)
+            val flutterFreq = 16f + 12f * solarFlare
+            val flutter = sin(particle.age * flutterFreq + particle.seed) * particle.size * (0.28f + 0.14f * solarFlare)
+            val h = particle.size * (2.25f + 0.75f * p) * (1f + 0.48f * solarFlare)
+            val w = particle.size * (0.85f - 0.22f * p) * (1f + 0.16f * solarFlare)
+            canvas.withSave {
+                translate(particle.x, particle.y)
+                rotate(particle.angleDeg)
+                drawRealisticFirePlume(
+                    this,
+                    paint,
+                    width = w,
+                    height = h,
+                    windBend = flutter,
+                    alphaScale = alpha,
+                    hotCoreFactor = (1f - p * 0.55f + 0.22f * solarFlare).coerceIn(0f, 1f),
+                    seed = particle.seed,
+                    age = particle.age,
+                )
+            }
+        }
+        paint.shader = null
     }
 
     fun drawParticles(

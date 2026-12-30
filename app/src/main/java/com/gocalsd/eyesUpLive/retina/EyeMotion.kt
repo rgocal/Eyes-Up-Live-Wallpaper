@@ -3,9 +3,13 @@ package com.gocalsd.eyesUpLive.retina
 import com.gocalsd.eyesUpLive.listeners.BatteryState
 import com.gocalsd.eyesUpLive.listeners.DeviceThermalState
 import com.gocalsd.eyesUpLive.listeners.FlashlightState
+import com.gocalsd.eyesUpLive.listeners.SensorGazeSample
+import com.gocalsd.eyesUpLive.settings.GhostGender
 import com.gocalsd.eyesUpLive.settings.GhostShellStyle
 import com.gocalsd.eyesUpLive.settings.ShellEffect
-import com.gocalsd.eyesUpLive.shell.SphereShellMotion
+import com.gocalsd.eyesUpLive.shell.profile.ClassicEmitterProfile
+import com.gocalsd.eyesUpLive.shell.profile.ShellEmitterProfile
+import com.gocalsd.eyesUpLive.shell.profile.emitterProfileFor
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -127,6 +131,7 @@ data class ScorchMark(
     val duration: Float,
     val emberAlpha: Float,
     val charAlpha: Float,
+    val segmentIndex: Int = 0,
 )
 
 enum class SolarParticleKind {
@@ -249,6 +254,18 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         private set
     var flashlightLevel: Float = 0f
         private set
+    var notificationAlertFlare: Float = 0f
+        private set
+    var notificationBeaconLevel: Float = 0f
+        private set
+    var notificationPingProgress: Float = 0f
+        private set
+    var expressionTiltDeg: Float = 0f
+        private set
+    var irisFiligreeRotationDeg: Float = 0f
+        private set
+    var activeEyeFlare: Float = 0f
+        private set
 
     private val flakes = mutableListOf<RustFlake>()
     val rustParticles: List<RustFlake>
@@ -284,10 +301,25 @@ internal class EyeMotion(private val random: Random = Random.Default) {
 
     private var targetX = 0f
     private var targetY = 0f
-    private var lastInteraction = 0L
+    private var lastInteraction = Long.MIN_VALUE
+    private var eyeTrackTargetX = 0f
+    private var eyeTrackTargetY = 0f
+    private var lastEyeTrackTime = Long.MIN_VALUE
+    private var lastEyeTrackBlinkTriggerTime = Long.MIN_VALUE
+    private var targetSensorFocusBias = 0f
+    private var sensorFocusBias = 0f
+    private var targetSensorAttentionFlare = 0f
+    private var sensorAttentionFlare = 0f
+    private var baseFocusScale = 1f
+    private var baseEyeFlare = 0f
+    private var focusScaleResidual = 0f
+    private var focusFlareResidual = 0f
+    private var stretchResidual = 0f
+    private var irisFiligreeVelocityDegPerSec = FEMALE_IRIS_BASE_DEG_PER_SEC
     private var lastFrame: Long? = null
     private var touching = false
     private var blinkTime = -random.nextLong(4_000L, 9_001L)
+    private var pendingDoubleBlink = false
     private var focusTime = -random.nextLong(1_500L, 4_501L)
     private var stretchTime = -random.nextLong(2_000L, 5_501L)
     private var latestGyroLevel = 0f
@@ -328,7 +360,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     private var thermalTargetJitterX = 0f
     private var thermalTargetJitterY = 0f
     private var currentFlashlightState = FlashlightState()
+    private var unreadNotificationCount = 0
+    private var pendingNotificationTime = Long.MIN_VALUE
+    private var notificationAlertTime = Long.MIN_VALUE
+    private var notificationGlanceEndTime = Long.MIN_VALUE
+    private var notificationGlanceTargetX = 0f
+    private var notificationPingElapsed = -1f
     private var activeShellStyle = GhostShellStyle.CLASSIC
+    private var emitterProfile: ShellEmitterProfile = ClassicEmitterProfile
 
     fun lookAt(x: Float, y: Float, width: Float, height: Float, now: Long, isTouching: Boolean) {
         if (width <= 0f || height <= 0f) return
@@ -339,6 +378,65 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         targetY = dy * scale
         lastInteraction = now
         touching = isTouching
+    }
+
+    /**
+     * Feeds normalized gaze coordinates (`-1f..1f` along screen X/Y) into the gaze target.
+     * Active touch interactions ([lookAt]) take priority until their hold window expires, after
+     * which the Ghost seamlessly resumes following sensor gaze.
+     */
+    fun onEyeTracking(
+        normX: Float,
+        normY: Float,
+        now: Long,
+        blinkStrength: Float = 0f,
+    ) {
+        val clampedX = normX.coerceIn(-1f, 1f)
+        val clampedY = normY.coerceIn(-1f, 1f)
+        val scale = MAX_GAZE / maxOf(1f, hypot(clampedX, clampedY))
+        eyeTrackTargetX = clampedX * scale
+        eyeTrackTargetY = clampedY * scale
+        lastEyeTrackTime = now
+
+        if (
+            blinkStrength >= EYE_TRACK_BLINK_THRESHOLD &&
+            flashlightLevel <= 0.25f &&
+            blinkTime < 0L &&
+            (lastEyeTrackBlinkTriggerTime == Long.MIN_VALUE ||
+                now - lastEyeTrackBlinkTriggerTime >= EYE_TRACK_BLINK_COOLDOWN_MILLIS)
+        ) {
+            blinkTime = 0L
+            lastEyeTrackBlinkTriggerTime = now
+        }
+    }
+
+    /**
+     * Consumes a camera-free [SensorGazeSample] from [com.gocalsd.eyesUpLive.listeners.SensorGazeListener],
+     * updating parallax gaze target, ambient-light/proximity pupil dilation bias, and presence
+     * attention pulses.
+     */
+    fun onSensorGaze(sample: SensorGazeSample) {
+        onEyeTracking(
+            normX = sample.x,
+            normY = sample.y,
+            now = sample.timestampMs,
+            blinkStrength = if (sample.triggerBlink) 1f else 0f,
+        )
+        targetSensorFocusBias = sample.focusBias.coerceIn(-0.10f, 0.14f)
+        if (sample.attentionPulse > 0.01f) {
+            targetSensorAttentionFlare = maxOf(
+                targetSensorAttentionFlare,
+                sample.attentionPulse.coerceIn(0f, 1f),
+            )
+        }
+    }
+
+    fun clearEyeTracking() {
+        eyeTrackTargetX = 0f
+        eyeTrackTargetY = 0f
+        lastEyeTrackTime = Long.MIN_VALUE
+        targetSensorFocusBias = 0f
+        targetSensorAttentionFlare = 0f
     }
 
     fun onGyroscope(angularSpeedRadPerSec: Float, now: Long) {
@@ -396,6 +494,23 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         }
     }
 
+    fun onNotificationState(unreadCount: Int) {
+        unreadNotificationCount = unreadCount.coerceAtLeast(0)
+        if (lastFrame == null) {
+            notificationBeaconLevel = if (unreadNotificationCount > 0) 1f else 0f
+        }
+    }
+
+    fun onNotificationArrived(now: Long) {
+        pendingNotificationTime = now
+    }
+
+    fun clearNotifications() {
+        unreadNotificationCount = 0
+        pendingNotificationTime = Long.MIN_VALUE
+        notificationGlanceEndTime = Long.MIN_VALUE
+    }
+
     fun release(now: Long) {
         if (touching) lastInteraction = now
         touching = false
@@ -403,6 +518,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
 
     fun pause(now: Long) {
         release(now)
+        clearEyeTracking()
         latestGyroLevel = 0f
         latestShake = 0f
         lastFrame = null
@@ -414,9 +530,11 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         eyeStretchEnabled: Boolean = false,
         shellEffect: ShellEffect = ShellEffect.NONE,
         shellStyle: GhostShellStyle = GhostShellStyle.CLASSIC,
+        ghostGender: GhostGender = GhostGender.NEUTRAL,
     ) {
         if (activeShellStyle != shellStyle) {
             activeShellStyle = shellStyle
+            emitterProfile = emitterProfileFor(shellStyle)
             if (scorchList.isNotEmpty()) scorchList.clear()
         }
         val previous = lastFrame
@@ -455,6 +573,48 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             val unlockDecay = if (now - unlockFlareTime > UNLOCK_HOLD_MILLIS) UNLOCK_DECAY_RATE else 0.5f
             unlockFlare *= exp(-unlockDecay * elapsed)
             if (unlockFlare < 0.001f) unlockFlare = 0f
+        }
+
+        if (pendingNotificationTime != Long.MIN_VALUE) {
+            val notifAge = now - pendingNotificationTime
+            pendingNotificationTime = Long.MIN_VALUE
+            if (notifAge in 0L..NOTIFICATION_EXPIRE_MILLIS) {
+                notificationAlertFlare = 0.88f
+                notificationAlertTime = now
+                notificationGlanceEndTime = now + NOTIFICATION_GLANCE_DURATION_MILLIS
+                notificationGlanceTargetX = (if (random.nextBoolean()) 1f else -1f) * (MAX_GAZE * 0.24f)
+                notificationPingElapsed = 0f
+            }
+        }
+
+        if (notificationAlertFlare > 0f) {
+            val notifDecay = if (now - notificationAlertTime > NOTIFICATION_HOLD_MILLIS) {
+                NOTIFICATION_DECAY_RATE
+            } else {
+                0.6f
+            }
+            notificationAlertFlare *= exp(-notifDecay * elapsed)
+            if (notificationAlertFlare < 0.001f) notificationAlertFlare = 0f
+        }
+
+        if (notificationPingElapsed >= 0f) {
+            notificationPingElapsed += elapsed
+            if (notificationPingElapsed >= NOTIFICATION_PING_DURATION_SEC) {
+                notificationPingElapsed = -1f
+                notificationPingProgress = 0f
+            } else {
+                notificationPingProgress = (notificationPingElapsed / NOTIFICATION_PING_DURATION_SEC)
+                    .coerceIn(0f, 1f)
+            }
+        }
+
+        val targetBeacon = if (unreadNotificationCount > 0) 1f else 0f
+        val beaconRate = if (targetBeacon > notificationBeaconLevel) 4.5f else 5.5f
+        notificationBeaconLevel += (targetBeacon - notificationBeaconLevel) * (1f - exp(-beaconRate * elapsed))
+        if (notificationBeaconLevel < 0.002f && targetBeacon == 0f) {
+            notificationBeaconLevel = 0f
+        } else if (notificationBeaconLevel > 0.998f && targetBeacon == 1f) {
+            notificationBeaconLevel = 1f
         }
 
         if (latestShake > 0f) {
@@ -704,40 +864,49 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (shellEffect == ShellEffect.SOLAR) {
             solarLevel += (1f - solarLevel) * (1f - exp(-SURGE_ACTIVATE_RATE * elapsed))
             if (solarLevel > 0.995f) solarLevel = 1f
+            val thermalSolarFloor = DeviceThermalState.solarFlareFloorForStress(thermalStress)
+            val thermalSolarMult = DeviceThermalState.solarSpawnMultiplierForStress(thermalStress)
+            val shakeHeatBoost = 1f + (thermalSolarMult - 1f) * 0.55f
             if (latestShake > 0.08f) {
-                val targetSolarFlare = latestShake.coerceIn(0f, 1f)
+                val targetSolarFlare = maxOf(latestShake.coerceIn(0f, 1f), thermalSolarFloor)
                 solarFlare = maxOf(solarFlare, targetSolarFlare)
-                solarSpawnCarry += (18f + targetSolarFlare * 28f) * elapsed
-                topPlumeSpawnCarry += (5.0f + targetSolarFlare * 7.5f) * elapsed
-                smokeSpawnCarry += (10.5f + targetSolarFlare * 14f) * elapsed
-                nextScorchDelay = minOf(nextScorchDelay, 0.08f)
-            } else if (solarFlare > 0f) {
-                solarFlare *= exp(-SOLAR_FLARE_DECAY_RATE * elapsed)
-                if (solarFlare < 0.002f) solarFlare = 0f
-                solarSpawnCarry += (8.0f + solarFlare * 14f) * elapsed
-                topPlumeSpawnCarry += (2.4f + solarFlare * 4.5f) * elapsed
-                smokeSpawnCarry += (5.5f + solarFlare * 8f) * elapsed
+                solarSpawnCarry += (18f + targetSolarFlare * 28f) * shakeHeatBoost * elapsed
+                topPlumeSpawnCarry += (5.0f + targetSolarFlare * 7.5f) * shakeHeatBoost * elapsed
+                smokeSpawnCarry += (10.5f + targetSolarFlare * 14f) * shakeHeatBoost * elapsed
+                nextScorchDelay = minOf(nextScorchDelay, 0.08f / thermalSolarMult)
             } else {
-                solarSpawnCarry += 7.0f * elapsed
-                topPlumeSpawnCarry += 2.1f * elapsed
-                smokeSpawnCarry += 4.8f * elapsed
+                if (solarFlare > thermalSolarFloor) {
+                    solarFlare = thermalSolarFloor +
+                        (solarFlare - thermalSolarFloor) * exp(-SOLAR_FLARE_DECAY_RATE * elapsed)
+                    if (solarFlare - thermalSolarFloor < 0.002f) solarFlare = thermalSolarFloor
+                } else if (solarFlare < thermalSolarFloor) {
+                    solarFlare += (thermalSolarFloor - solarFlare) * (1f - exp(-2.6f * elapsed))
+                    if (thermalSolarFloor - solarFlare < 0.002f) solarFlare = thermalSolarFloor
+                }
+                if (solarFlare > 0f) {
+                    solarSpawnCarry += (8.0f + solarFlare * 14f) * thermalSolarMult * elapsed
+                    topPlumeSpawnCarry += (2.4f + solarFlare * 4.5f) * thermalSolarMult * elapsed
+                    smokeSpawnCarry += (5.5f + solarFlare * 8f) * thermalSolarMult * elapsed
+                } else {
+                    solarSpawnCarry += 7.0f * thermalSolarMult * elapsed
+                    topPlumeSpawnCarry += 2.1f * thermalSolarMult * elapsed
+                    smokeSpawnCarry += 4.8f * thermalSolarMult * elapsed
+                }
             }
+            val burst = solarFlare > 0.2f || latestShake > 0.08f || thermalStress > 0.25f
             val plumeCount = topPlumeSpawnCarry.toInt()
             if (plumeCount > 0) {
                 topPlumeSpawnCarry -= plumeCount
-                val burst = solarFlare > 0.2f || latestShake > 0.08f
                 repeat(plumeCount) { spawnTopFlamePlume(burst) }
             }
             val smokeCount = smokeSpawnCarry.toInt()
             if (smokeCount > 0) {
                 smokeSpawnCarry -= smokeCount
-                val burst = solarFlare > 0.2f || latestShake > 0.08f
                 repeat(smokeCount) { spawnSmokePuff(burst) }
             }
             val solarCount = solarSpawnCarry.toInt()
             if (solarCount > 0) {
                 solarSpawnCarry -= solarCount
-                val burst = solarFlare > 0.2f || latestShake > 0.08f
                 repeat(solarCount) { spawnSolarParticle(burst) }
             }
 
@@ -745,12 +914,12 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             var safety = 0
             while (nextScorchDelay <= 0f && safety < 4) {
                 safety++
-                val burstIntensity = maxOf(solarFlare, latestShake).coerceIn(0f, 1f)
+                val burstIntensity = maxOf(solarFlare, latestShake, thermalStress * 0.85f).coerceIn(0f, 1f)
                 spawnRandomScorchMark(burstIntensity)
                 val baseInterval = if (burstIntensity > 0.16f) {
-                    0.07f + random.nextFloat() * 0.11f
+                    (0.07f + random.nextFloat() * 0.11f) / (1f + thermalStress * 0.45f)
                 } else {
-                    0.26f + random.nextFloat() * 0.36f
+                    (0.26f + random.nextFloat() * 0.36f) / thermalSolarMult
                 }
                 nextScorchDelay += baseInterval
             }
@@ -783,88 +952,182 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         } else {
             blinkTime += blinkMillis
         }
+        val blinkCloseMs = when (ghostGender) {
+            GhostGender.MALE -> 75L
+            GhostGender.FEMALE -> 115L
+            GhostGender.NEUTRAL -> 100L
+        }
+        val blinkHoldEndMs = when (ghostGender) {
+            GhostGender.MALE -> 115L
+            GhostGender.FEMALE -> 170L
+            GhostGender.NEUTRAL -> 150L
+        }
+        val blinkOpenEndMs = when (ghostGender) {
+            GhostGender.MALE -> 225L
+            GhostGender.FEMALE -> 345L
+            GhostGender.NEUTRAL -> 300L
+        }
         blink = when {
             blinkTime < 0L -> 0f
-            blinkTime < 100L -> blinkTime / 100f
-            blinkTime < 150L -> 1f
-            blinkTime < 300L -> (300L - blinkTime) / 150f
+            blinkTime < blinkCloseMs -> blinkTime / blinkCloseMs.toFloat()
+            blinkTime < blinkHoldEndMs -> 1f
+            blinkTime < blinkOpenEndMs -> (blinkOpenEndMs - blinkTime) / (blinkOpenEndMs - blinkHoldEndMs).toFloat()
             else -> {
-                blinkTime = -random.nextLong(4_000L, 9_001L)
+                if (ghostGender == GhostGender.FEMALE && !pendingDoubleBlink && random.nextFloat() < 0.34f) {
+                    pendingDoubleBlink = true
+                    blinkTime = -180L
+                } else {
+                    pendingDoubleBlink = false
+                    blinkTime = when (ghostGender) {
+                        GhostGender.MALE -> -random.nextLong(4_500L, 9_501L)
+                        GhostGender.FEMALE -> -random.nextLong(3_500L, 7_801L)
+                        GhostGender.NEUTRAL -> -random.nextLong(4_000L, 9_001L)
+                    }
+                }
                 0f
             }
         }
         if (glitchShutterSpasm > 0.01f) {
             blink = maxOf(blink, glitchShutterSpasm).coerceIn(0f, 1f)
         }
+        val relax = exp(-8f * elapsed)
         if (eyeFocusEnabled) {
+            val wasIdle = focusTime < 0L
             focusTime += sluggishMillis
             when {
                 focusTime < 0L -> {
-                    eyeFocusScale = 1f
-                    eyeFlare = 0f
+                    baseFocusScale = 1f + (baseFocusScale - 1f) * relax
+                    baseEyeFlare *= relax
+                    if (baseEyeFlare < 0.001f) baseEyeFlare = 0f
+                    if (abs(baseFocusScale - 1f) < 0.001f) baseFocusScale = 1f
                 }
                 focusTime < FOCUS_DURATION_MILLIS -> {
+                    if (wasIdle) {
+                        focusScaleResidual = baseFocusScale - 1f
+                        focusFlareResidual = baseEyeFlare
+                    } else if (focusScaleResidual != 0f || focusFlareResidual != 0f) {
+                        val residualDecay = exp(-10f * elapsed)
+                        focusScaleResidual *= residualDecay
+                        focusFlareResidual *= residualDecay
+                        if (abs(focusScaleResidual) < 0.001f) focusScaleResidual = 0f
+                        if (abs(focusFlareResidual) < 0.001f) focusFlareResidual = 0f
+                    }
                     val t = focusTime / FOCUS_DURATION_MILLIS.toFloat()
-                    eyeFocusScale = when {
+                    val curveFocus = when {
                         t < 0.28f -> smoothLerp(1f, 0.80f, t / 0.28f)
                         t < 0.58f -> smoothLerp(0.80f, 1.15f, (t - 0.28f) / 0.30f)
                         t < 0.80f -> smoothLerp(1.15f, 0.94f, (t - 0.58f) / 0.22f)
                         else -> smoothLerp(0.94f, 1f, (t - 0.80f) / 0.20f)
                     }
-                    eyeFlare = when {
+                    val curveFlare = when {
                         t < 0.50f -> smoothLerp(0f, 0.35f, t / 0.50f)
                         t < 0.68f -> smoothLerp(0.35f, 1f, (t - 0.50f) / 0.18f)
                         else -> smoothLerp(1f, 0f, (t - 0.68f) / 0.32f)
                     }
+                    baseFocusScale = (curveFocus + focusScaleResidual).coerceIn(0.72f, 1.24f)
+                    baseEyeFlare = (curveFlare + focusFlareResidual).coerceIn(0f, 1f)
                 }
                 else -> {
                     focusTime = -random.nextLong(2_500L, 6_501L)
-                    eyeFocusScale = 1f
-                    eyeFlare = 0f
+                    focusScaleResidual = 0f
+                    focusFlareResidual = 0f
+                    baseFocusScale = 1f + (baseFocusScale - 1f) * relax
+                    baseEyeFlare *= relax
+                    if (baseEyeFlare < 0.001f) baseEyeFlare = 0f
+                    if (abs(baseFocusScale - 1f) < 0.001f) baseFocusScale = 1f
                 }
             }
         } else {
-            focusTime = -random.nextLong(1_500L, 4_501L)
-            val relax = exp(-8f * elapsed)
-            eyeFocusScale = 1f + (eyeFocusScale - 1f) * relax
-            eyeFlare *= relax
-            if (eyeFlare < 0.001f) eyeFlare = 0f
-            if (abs(eyeFocusScale - 1f) < 0.001f) eyeFocusScale = 1f
+            if (focusTime >= 0L) {
+                focusTime = -random.nextLong(1_500L, 4_501L)
+            }
+            focusScaleResidual = 0f
+            focusFlareResidual = 0f
+            baseFocusScale = 1f + (baseFocusScale - 1f) * relax
+            baseEyeFlare *= relax
+            if (baseEyeFlare < 0.001f) baseEyeFlare = 0f
+            if (abs(baseFocusScale - 1f) < 0.001f) baseFocusScale = 1f
+        }
+        val sensorFocusTarget = if (lastEyeTrackTime != Long.MIN_VALUE) targetSensorFocusBias else 0f
+        sensorFocusBias += (sensorFocusTarget - sensorFocusBias) * (1f - exp(-4.5f * elapsed))
+        if (abs(sensorFocusBias) < 0.001f && sensorFocusTarget == 0f) {
+            sensorFocusBias = 0f
+        }
+        if (targetSensorAttentionFlare > 0f) {
+            targetSensorAttentionFlare *= exp(-3.6f * elapsed)
+            if (targetSensorAttentionFlare < 0.002f) targetSensorAttentionFlare = 0f
+        }
+        val attentionRate = if (targetSensorAttentionFlare > sensorAttentionFlare) 18f else 5.5f
+        sensorAttentionFlare += (targetSensorAttentionFlare - sensorAttentionFlare) * (1f - exp(-attentionRate * elapsed))
+        if (sensorAttentionFlare < 0.002f && targetSensorAttentionFlare == 0f) {
+            sensorAttentionFlare = 0f
+        }
+
+        var composedFocusScale = baseFocusScale
+        if (abs(sensorFocusBias) > 0.001f || sensorAttentionFlare > 0.01f) {
+            composedFocusScale += sensorFocusBias + sensorAttentionFlare * 0.045f
         }
         if (glitchIntensity > 0.18f) {
-            val focusJitter = sin(glitchSeed.toDouble()).toFloat() * 0.14f * glitchIntensity
-            eyeFocusScale = (eyeFocusScale + focusJitter).coerceIn(0.72f, 1.24f)
+            composedFocusScale += sin(glitchSeed.toDouble()).toFloat() * 0.14f * glitchIntensity
         }
         if (thermalStress > 0.10f) {
-            val strainPulse = sin((phase * (10.0 + thermalStress * 12.0)) * PI).toFloat()
-            val strainTighten = -0.055f * thermalStress + strainPulse * 0.028f * thermalStress
-            eyeFocusScale = (eyeFocusScale + strainTighten).coerceIn(0.72f, 1.24f)
+            val strainPulse = GhostEye.harmonicPulse(
+                phase = phase,
+                slowCycles = 5,
+                fastCycles = 11,
+                blend = thermalStress,
+            )
+            composedFocusScale += -0.055f * thermalStress + strainPulse * 0.028f * thermalStress
         }
+        eyeFocusScale = composedFocusScale.coerceIn(0.72f, 1.24f)
+        eyeFlare = maxOf(baseEyeFlare, if (sensorAttentionFlare > 0.01f) sensorAttentionFlare * 0.45f else 0f)
+
         if (eyeStretchEnabled) {
+            val wasIdle = stretchTime < 0L
             stretchTime += sluggishMillis
             when {
-                stretchTime < 0L -> retinaStretch = 0f
+                stretchTime < 0L -> {
+                    retinaStretch *= relax
+                    if (retinaStretch < 0.001f) retinaStretch = 0f
+                }
                 stretchTime < STRETCH_DURATION_MILLIS -> {
+                    if (wasIdle) {
+                        stretchResidual = retinaStretch
+                    } else if (stretchResidual > 0f) {
+                        stretchResidual *= exp(-10f * elapsed)
+                        if (stretchResidual < 0.001f) stretchResidual = 0f
+                    }
                     val t = stretchTime / STRETCH_DURATION_MILLIS.toFloat()
-                    retinaStretch = when {
+                    val curveStretch = when {
                         t < 0.34f -> smoothLerp(0f, 1f, t / 0.34f)
                         t < 0.54f -> smoothLerp(1f, 0.92f, (t - 0.34f) / 0.20f)
                         t < 0.68f -> smoothLerp(0.92f, 1f, (t - 0.54f) / 0.14f)
                         else -> smoothLerp(1f, 0f, (t - 0.68f) / 0.32f)
                     }
+                    retinaStretch = (curveStretch + stretchResidual).coerceIn(0f, 1f)
                 }
                 else -> {
                     stretchTime = -random.nextLong(3_500L, 8_001L)
-                    retinaStretch = 0f
+                    stretchResidual = 0f
+                    retinaStretch *= relax
+                    if (retinaStretch < 0.001f) retinaStretch = 0f
                 }
             }
         } else {
-            stretchTime = -random.nextLong(2_000L, 5_501L)
-            retinaStretch *= exp(-8f * elapsed)
+            if (stretchTime >= 0L) {
+                stretchTime = -random.nextLong(2_000L, 5_501L)
+            }
+            stretchResidual = 0f
+            retinaStretch *= relax
             if (retinaStretch < 0.001f) retinaStretch = 0f
         }
 
-        val effectiveElapsed = if (glitchPhaseFreeze) 0f else elapsed * animationSpeedScale
+        val phasePersonalityScale = when (ghostGender) {
+            GhostGender.MALE -> 0.94f
+            GhostGender.FEMALE -> 1.08f
+            GhostGender.NEUTRAL -> 1f
+        }
+        val effectiveElapsed = if (glitchPhaseFreeze) 0f else elapsed * animationSpeedScale * phasePersonalityScale
         val rawPhase = phase + effectiveElapsed / 4f + glitchPhaseNudge
         val rawShellPhase = shellPhase + effectiveElapsed / 20f + glitchPhaseNudge * 0.45f
         phase = ((rawPhase % 1f) + 1f) % 1f
@@ -880,6 +1143,8 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         val nonFlashlightFlare = maxOf(
             latestGyroLevel * (1f - buildupLevel * 0.65f),
             unlockFlare,
+            notificationAlertFlare * 0.78f,
+            sensorAttentionFlare * 0.28f,
             reviveGlow * 0.85f,
             surgeFlare * 0.62f,
             chargingSurgeFlare * 0.85f,
@@ -890,18 +1155,62 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             nonFlashlightFlare,
             flashlightLevel * 0.92f,
         )
-        val flareRate = (if (targetFlare > flare) FLARE_ATTACK_RATE else FLARE_DECAY_RATE) *
-            if (reviveGlow > 0.1f || unlockFlare > 0.1f || chargingSurgeFlare > 0.1f || flashlightLevel > 0.1f) 1f else animationSpeedScale
+        val flareAttackMultiplier = when (ghostGender) {
+            GhostGender.MALE -> 1.16f
+            GhostGender.FEMALE -> 0.94f
+            GhostGender.NEUTRAL -> 1f
+        }
+        val flareRate = (if (targetFlare > flare) FLARE_ATTACK_RATE * flareAttackMultiplier else FLARE_DECAY_RATE) *
+            if (
+                reviveGlow > 0.1f ||
+                unlockFlare > 0.1f ||
+                notificationAlertFlare > 0.1f ||
+                chargingSurgeFlare > 0.1f ||
+                flashlightLevel > 0.1f
+            ) 1f else animationSpeedScale
         flare += (targetFlare - flare) * (1f - exp(-flareRate * elapsed))
         if (flare < 0.001f && targetFlare == 0f) flare = 0f
 
+        val targetActiveEyeFlare = maxOf(
+            eyeFlare,
+            notificationAlertFlare * 0.85f,
+            reviveGlow * 0.85f,
+            surgeFlare * 0.92f,
+            chargingSurgeFlare * 0.96f,
+            cosmicFlare * 0.78f,
+            floraFlare * 0.45f,
+            solarFlare * 0.85f,
+            flashlightLevel * 0.92f,
+        ).coerceIn(0f, 1f)
+        val activeEyeFlareRate = if (targetActiveEyeFlare > activeEyeFlare) 12f else 5.5f
+        activeEyeFlare += (targetActiveEyeFlare - activeEyeFlare) * (1f - exp(-activeEyeFlareRate * elapsed))
+        if (activeEyeFlare < 0.001f && targetActiveEyeFlare == 0f) activeEyeFlare = 0f
+
+        // Continuous 0..360° angular integrator for the Female iris filigree ticks so flares smoothly
+        // accelerate rotation and coast back into the steady timer with zero wraps, stops, or resets.
+        val targetIrisVelocity = (
+            FEMALE_IRIS_BASE_DEG_PER_SEC +
+                maxOf(flare, activeEyeFlare) * FEMALE_IRIS_FLARE_EXTRA_DEG_PER_SEC
+            ) * animationSpeedScale
+        val irisAccelRate = if (targetIrisVelocity > irisFiligreeVelocityDegPerSec) 6.5f else 2.6f
+        irisFiligreeVelocityDegPerSec += (targetIrisVelocity - irisFiligreeVelocityDegPerSec) *
+            (1f - exp(-irisAccelRate * elapsed))
+        irisFiligreeRotationDeg = (
+            (irisFiligreeRotationDeg + irisFiligreeVelocityDegPerSec * elapsed) % 360f + 360f
+            ) % 360f
+
+        val spinPersonalityScale = when (ghostGender) {
+            GhostGender.MALE -> 0.88f
+            GhostGender.FEMALE -> 1.16f
+            GhostGender.NEUTRAL -> 1f
+        }
         val activity = maxOf(nonFlashlightFlare, unlockFlare, chargingSurgeFlare, latestGyroLevel * (1f - buildupLevel * 0.65f))
         val targetSpinVelocity = if (activity > SPIN_ACTIVATION_THRESHOLD) {
             val spinIntensity = ((activity - SPIN_ACTIVATION_THRESHOLD) / (1f - SPIN_ACTIVATION_THRESHOLD))
                 .coerceIn(0f, 1f)
             val baseSpin = BASE_GYRO_SPIN_DEG_PER_SEC +
                 (spinIntensity * spinIntensity) * MAX_EXTRA_GYRO_SPIN_DEG_PER_SEC
-            baseSpin * (1f - buildupLevel * 0.78f)
+            baseSpin * (1f - buildupLevel * 0.78f) * spinPersonalityScale
         } else {
             0f
         }
@@ -930,18 +1239,69 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             }
         }
 
-        val tracking = touching || now - lastInteraction < HOLD_MILLIS
-        val destinationX = (if (tracking) targetX else 0f) + glitchGazeOffsetX
-        val destinationY = (if (tracking) targetY else 0f) + glitchGazeOffsetY
+        val touchTracking = touching ||
+            (lastInteraction != Long.MIN_VALUE && now - lastInteraction < HOLD_MILLIS)
+        val eyeTracking = !touchTracking &&
+            lastEyeTrackTime != Long.MIN_VALUE &&
+            now - lastEyeTrackTime in 0L until EYE_TRACK_HOLD_MILLIS
+        val notificationGlancing = !touchTracking &&
+            !eyeTracking &&
+            notificationGlanceEndTime != Long.MIN_VALUE &&
+            now < notificationGlanceEndTime
+        val femaleIdleSwayScale = if (ghostGender == GhostGender.FEMALE) {
+            (1f - buildupLevel / 0.7f).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val baseX = when {
+            touchTracking -> targetX
+            eyeTracking -> eyeTrackTargetX
+            notificationGlancing -> notificationGlanceTargetX
+            femaleIdleSwayScale > 0f -> sin(phase * 2.0 * PI).toFloat() * 0.026f * femaleIdleSwayScale
+            else -> 0f
+        }
+        val baseY = when {
+            touchTracking -> targetY
+            eyeTracking -> eyeTrackTargetY
+            notificationGlancing -> -MAX_GAZE * 0.88f
+            femaleIdleSwayScale > 0f -> sin(phase * 4.0 * PI).toFloat() * 0.014f * femaleIdleSwayScale
+            else -> 0f
+        }
+        val destinationX = baseX + glitchGazeOffsetX
+        val destinationY = baseY + glitchGazeOffsetY
+        val gazePersonalityScale = when (ghostGender) {
+            GhostGender.MALE -> 1.38f
+            GhostGender.FEMALE -> 0.82f
+            GhostGender.NEUTRAL -> 1f
+        }
         val trackingScale = (1f - buildupLevel * 0.80f) * (1f - lowBatterySeverity * 0.45f)
         val rate = if (glitchIntensity > 0.25f) {
             22f
         } else {
-            (if (tracking) 9f else 3.5f) * trackingScale
+            val baseRate = when {
+                touchTracking -> 9f
+                eyeTracking -> EYE_TRACK_BLEND_RATE
+                notificationGlancing -> NOTIFICATION_GLANCE_BLEND_RATE
+                else -> 3.5f
+            }
+            baseRate * trackingScale * gazePersonalityScale
         }
         val blend = 1f - exp(-rate * elapsed)
         gazeX += (destinationX - gazeX) * blend
         gazeY += (destinationY - gazeY) * blend
+
+        val targetTiltDeg = if (ghostGender == GhostGender.FEMALE) {
+            val gazeTilt = (gazeX / MAX_GAZE).coerceIn(-1f, 1f) * FEMALE_CURIOUS_TILT_MAX_DEG
+            val idleSway = sin(shellPhase * 4.0 * PI).toFloat() * FEMALE_IDLE_SWAY_DEG
+            (gazeTilt + idleSway) * (1f - buildupLevel * 0.75f)
+        } else {
+            0f
+        }
+        val tiltRate = if (ghostGender == GhostGender.FEMALE) 3.2f else 7.0f
+        expressionTiltDeg += (targetTiltDeg - expressionTiltDeg) * (1f - exp(-tiltRate * elapsed))
+        if (abs(expressionTiltDeg) < 0.02f && targetTiltDeg == 0f) {
+            expressionTiltDeg = 0f
+        }
     }
 
     private fun updateThermalState(elapsed: Float) {
@@ -1367,104 +1727,11 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         )
     }
 
-    private fun createShellEdgeArc(sx: Float, sy: Float, burst: Float): SurgeArc {
-        val (x1, y1, x2, y2) = if (activeShellStyle == GhostShellStyle.SPHERE) {
-            val quadrantAngle = when {
-                sx > 0f && sy < 0f -> -45f
-                sx > 0f && sy > 0f -> 45f
-                sx < 0f && sy > 0f -> 135f
-                else -> 225f
-            }
-            val a1 = Math.toRadians((quadrantAngle - 28f + random.nextFloat() * 24f).toDouble())
-            val a2 = Math.toRadians((quadrantAngle + 6f + random.nextFloat() * 24f).toDouble())
-            val r1 = if (random.nextBoolean()) 2.95f else 1.58f
-            val r2 = if (random.nextBoolean()) 2.98f else 2.25f
-            arrayOf(
-                (cos(a1) * r1).toFloat(),
-                (sin(a1) * r1).toFloat(),
-                (cos(a2) * r2).toFloat(),
-                (sin(a2) * r2).toFloat(),
-            )
-        } else {
-            val onWing = random.nextBoolean()
-            val (ax, ay, bx, by) = if (onWing) {
-                if (random.nextBoolean()) {
-                    arrayOf(sx * 1.84f, sy * 1.98f, sx * 3.80f, sy * 0.39f)
-                } else {
-                    arrayOf(sx * 1.02f, sy * 1.04f, sx * 1.84f, sy * 1.98f)
-                }
-            } else {
-                arrayOf(sx * 0.43f, sy * 3.65f, sx * 1.84f, sy * 1.98f)
-            }
-            val t1 = random.nextFloat() * 0.65f
-            val t2 = (t1 + 0.22f + random.nextFloat() * 0.35f).coerceAtMost(1f)
-            arrayOf(
-                ax + (bx - ax) * t1,
-                ay + (by - ay) * t1,
-                ax + (bx - ax) * t2 + sx * (random.nextFloat() - 0.3f) * 0.22f,
-                ay + (by - ay) * t2 + sy * (random.nextFloat() - 0.3f) * 0.22f,
-            )
-        }
-        val duration = 0.12f + random.nextFloat() * 0.16f
-        return SurgeArc(
-            x1 = x1,
-            y1 = y1,
-            x2 = x2,
-            y2 = y2,
-            jitter = 0.14f + 0.18f * burst + random.nextFloat() * 0.08f,
-            segments = 2 + random.nextInt(3),
-            alpha = 0f,
-            intensity = 0.72f + 0.28f * burst,
-            seed = random.nextInt(),
-            foreground = true,
-            hasFork = random.nextFloat() < (0.35f + 0.45f * burst),
-            age = 0f,
-            duration = duration,
-        )
-    }
+    private fun createShellEdgeArc(sx: Float, sy: Float, burst: Float): SurgeArc =
+        emitterProfile.createShellEdgeArc(sx, sy, burst, random)
 
-    private fun createOutwardSpikeArc(sx: Float, sy: Float, burst: Float): SurgeArc {
-        val (ox, oy, baseAngleDeg) = if (activeShellStyle == GhostShellStyle.SPHERE) {
-            val anchorDeg = when (random.nextInt(4)) {
-                0 -> if (sy < 0f) -90f + sx * 14f else 90f - sx * 14f
-                1 -> atan2(sy.toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat())
-                2 -> atan2((sy * 0.6f).toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat())
-                else -> atan2(sy.toDouble(), (sx * 0.6f).toDouble()).toFloat() * (180f / PI.toFloat())
-            }
-            val anchorRad = Math.toRadians(anchorDeg.toDouble())
-            Triple((cos(anchorRad) * 3.0f).toFloat(), (sin(anchorRad) * 3.0f).toFloat(), anchorDeg)
-        } else {
-            val anchorRoll = random.nextInt(4)
-            when (anchorRoll) {
-                0 -> Triple(sx * 0.38f, sy * 3.62f, if (sy < 0f) -90f + sx * 22f else 90f - sx * 22f)
-                1 -> Triple(sx * 1.82f, sy * 1.96f, atan2(sy.toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat()))
-                2 -> Triple(sx * 3.78f, sy * 0.30f, if (sx > 0f) sy * 14f else 180f - sy * 14f)
-                else -> Triple(sx * 2.75f, sy * 1.22f, atan2((sy * 0.7f).toDouble(), sx.toDouble()).toFloat() * (180f / PI.toFloat()))
-            }
-        }
-        val angleRad = Math.toRadians((baseAngleDeg + (random.nextFloat() * 2f - 1f) * 34f).toDouble())
-        val len = if (burst > 0.14f) {
-            0.75f + burst * (1.45f + random.nextFloat() * 1.45f)
-        } else {
-            0.30f + random.nextFloat() * 0.55f
-        }
-        val duration = if (burst > 0.14f) 0.14f + random.nextFloat() * 0.18f else 0.10f + random.nextFloat() * 0.14f
-        return SurgeArc(
-            x1 = ox,
-            y1 = oy,
-            x2 = ox + (cos(angleRad) * len).toFloat(),
-            y2 = oy + (sin(angleRad) * len).toFloat(),
-            jitter = if (burst > 0.14f) 0.22f + 0.28f * burst else 0.11f + random.nextFloat() * 0.08f,
-            segments = if (burst > 0.14f) 4 + random.nextInt(2) else 2 + random.nextInt(2),
-            alpha = 0f,
-            intensity = 0.75f + 0.25f * burst,
-            seed = random.nextInt(),
-            foreground = true,
-            hasFork = burst > 0.14f || random.nextFloat() < 0.45f,
-            age = 0f,
-            duration = duration,
-        )
-    }
+    private fun createOutwardSpikeArc(sx: Float, sy: Float, burst: Float): SurgeArc =
+        emitterProfile.createOutwardSpikeArc(sx, sy, burst, random)
 
     private fun spawnStaticFleckNear(cx: Float, cy: Float, burst: Boolean) {
         if (sparkList.size >= MAX_SURGE_SPARKS) {
@@ -1646,73 +1913,12 @@ internal class EyeMotion(private val random: Random = Random.Default) {
             6, 7 -> ScorchZone.RIGHT_WING
             else -> ScorchZone.CORE
         }
-        val x: Float
-        val y: Float
-        if (activeShellStyle == GhostShellStyle.SPHERE) {
-            when (zone) {
-                ScorchZone.TOP_PLATE -> {
-                    val ang = Math.toRadians((-90f + (random.nextFloat() * 2f - 1f) * 14f).toDouble())
-                    val r = 1.45f + random.nextFloat() * 1.45f
-                    x = (cos(ang) * r).toFloat()
-                    y = (sin(ang) * r).toFloat()
-                }
-                ScorchZone.BOTTOM_PLATE -> {
-                    val ang = Math.toRadians((90f + (random.nextFloat() * 2f - 1f) * 14f).toDouble())
-                    val r = 1.45f + random.nextFloat() * 1.45f
-                    x = (cos(ang) * r).toFloat()
-                    y = (sin(ang) * r).toFloat()
-                }
-                ScorchZone.RIGHT_WING -> {
-                    val base = if (random.nextBoolean()) -45f else 45f
-                    val ang = Math.toRadians((base + (random.nextFloat() * 2f - 1f) * 28f).toDouble())
-                    val r = 1.72f + random.nextFloat() * 1.15f
-                    x = (cos(ang) * r).toFloat()
-                    y = (sin(ang) * r).toFloat()
-                }
-                ScorchZone.LEFT_WING -> {
-                    val base = if (random.nextBoolean()) 135f else 225f
-                    val ang = Math.toRadians((base + (random.nextFloat() * 2f - 1f) * 28f).toDouble())
-                    val r = 1.72f + random.nextFloat() * 1.15f
-                    x = (cos(ang) * r).toFloat()
-                    y = (sin(ang) * r).toFloat()
-                }
-                ScorchZone.CORE -> {
-                    val ang = random.nextFloat() * 6.283f
-                    val r = 1.24f + random.nextFloat() * 0.25f
-                    x = cos(ang) * r
-                    y = sin(ang) * r
-                }
-            }
-        } else {
-            when (zone) {
-                ScorchZone.TOP_PLATE -> {
-                    val u = random.nextFloat() * 2f - 1f
-                    x = u * 1.15f
-                    y = -(1.42f + random.nextFloat() * 1.75f * (1f - abs(u) * 0.45f))
-                }
-                ScorchZone.BOTTOM_PLATE -> {
-                    val u = random.nextFloat() * 2f - 1f
-                    x = u * 1.15f
-                    y = 1.42f + random.nextFloat() * 1.75f * (1f - abs(u) * 0.45f)
-                }
-                ScorchZone.LEFT_WING, ScorchZone.RIGHT_WING -> {
-                    val isUpper = random.nextBoolean()
-                    x = 1.45f + random.nextFloat() * 1.85f
-                    y = (if (isUpper) -1f else 1f) * (0.36f + random.nextFloat() * 0.95f * (1f - (x - 1.45f) / 2.6f))
-                }
-                ScorchZone.CORE -> {
-                    val ang = random.nextFloat() * 6.283f
-                    val r = 1.24f + random.nextFloat() * 0.25f
-                    x = cos(ang) * r
-                    y = sin(ang) * r
-                }
-            }
-        }
+        val sample = emitterProfile.sampleScorchPosition(zone, random)
         scorchList.add(
             ScorchMark(
                 zone = zone,
-                x = x,
-                y = y,
+                x = sample.first,
+                y = sample.second,
                 radius = (0.28f + random.nextFloat() * 0.34f) * (1f + 0.25f * burstIntensity),
                 rotation = random.nextFloat() * 360f,
                 seed = random.nextInt(),
@@ -1720,6 +1926,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                 duration = 3.2f + random.nextFloat() * 2.8f,
                 emberAlpha = 0f,
                 charAlpha = 0f,
+                segmentIndex = sample.third,
             )
         )
     }
@@ -1760,61 +1967,25 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (solarList.size >= MAX_SOLAR_PARTICLES) {
             solarList.removeAt(0)
         }
-        if (activeShellStyle == GhostShellStyle.SPHERE) {
-            val sphereMotion = SphereShellMotion.at(
-                phase = shellPhase,
-                flare = flare,
-                shimmer = phase,
-                chargingSurgeFlare = chargingSurgeFlare,
-                buildup = maxOf(rustLevel, frostLevel),
-            )
-            val openFactor = ((sphereMotion.sideHalfGapDeg - 1.4f) / 9.5f).coerceIn(0.25f, 1.35f)
-            val side = if (random.nextBoolean()) 1f else -1f
-            val ySpread = (random.nextFloat() * 2f - 1f) * (0.16f + sphereMotion.sideHalfGapDeg * 0.032f)
-            val spawnX = side * (2.15f + sphereMotion.quadrantExpand * 0.72f)
-            val outSpeed = (if (burst) 2.25f + random.nextFloat() * 1.95f else 1.15f + random.nextFloat() * 1.05f) *
-                (0.75f + 0.35f * openFactor)
-            val vx = side * outSpeed
-            val vy = -0.25f - random.nextFloat() * (if (burst) 0.85f else 0.55f) + ySpread * 0.4f
-            val angleDeg = atan2(vy.toDouble(), vx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
-            solarList.add(
-                SolarParticle(
-                    x = spawnX,
-                    y = ySpread,
-                    vx = vx,
-                    vy = vy,
-                    size = ((if (burst) 0.78f else 0.56f) + random.nextFloat() * 0.34f) * (0.72f + 0.38f * openFactor),
-                    angleDeg = angleDeg,
-                    alpha = if (burst) 0.94f else 0.78f + random.nextFloat() * 0.18f,
-                    age = 0f,
-                    duration = if (burst) 0.52f + random.nextFloat() * 0.38f else 0.48f + random.nextFloat() * 0.40f,
-                    kind = SolarParticleKind.TOP_PLUME,
-                    seed = random.nextInt(),
-                )
-            )
-            return
-        }
-        // Focus plumes off the top crown/apex like Hearthfire, with slight random lateral wander
-        val signedU = random.nextFloat() * 2f - 1f
-        val xSpread = signedU * abs(signedU) * 1.10f
-        val topContourY = -3.15f + abs(xSpread) * 0.72f + (random.nextFloat() - 0.5f) * 0.22f
-        val vx = 0.22f + xSpread * 0.14f + (random.nextFloat() * 2f - 1f) * 0.32f
-        val vy = -(if (burst) 1.95f + random.nextFloat() * 1.85f else 1.05f + random.nextFloat() * 1.05f)
-        val tiltDeg = 8f + xSpread * 6f + (random.nextFloat() * 2f - 1f) * 9f
+        val base = emitterProfile.spawnSolarPlume(
+            random = random,
+            burst = burst,
+            shellPhase = shellPhase,
+            flare = flare,
+            shimmer = phase,
+            chargingSurgeFlare = chargingSurgeFlare,
+            buildup = maxOf(rustLevel, frostLevel),
+        )
         solarList.add(
-            SolarParticle(
-                x = xSpread,
-                y = topContourY,
-                vx = vx,
-                vy = vy,
-                size = (if (burst) 0.85f else 0.65f) + random.nextFloat() * (if (burst) 0.45f else 0.35f),
-                angleDeg = tiltDeg,
-                alpha = if (burst) 0.94f else 0.78f + random.nextFloat() * 0.18f,
-                age = 0f,
-                duration = if (burst) 0.55f + random.nextFloat() * 0.42f else 0.52f + random.nextFloat() * 0.45f,
-                kind = SolarParticleKind.TOP_PLUME,
-                seed = random.nextInt(),
-            )
+            if (thermalStress > 0.06f) {
+                base.copy(
+                    vx = base.vx * (1f + thermalStress * 0.25f),
+                    vy = base.vy * (1f + thermalStress * 0.38f),
+                    size = base.size * (1f + thermalStress * 0.24f),
+                )
+            } else {
+                base
+            }
         )
     }
 
@@ -1822,63 +1993,19 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (solarList.size >= MAX_SOLAR_PARTICLES) {
             solarList.removeAt(0)
         }
-        val isFlame = random.nextFloat() < (if (burst) 0.24f else 0.14f)
-        val spawnX: Float
-        val spawnY: Float
-        val vx: Float
-        val vy: Float
-        if (activeShellStyle == GhostShellStyle.SPHERE) {
-            val side = if (random.nextBoolean()) 1f else -1f
-            if (isFlame) {
-                spawnX = side * (2.25f + random.nextFloat() * 0.55f)
-                spawnY = (random.nextFloat() * 2f - 1f) * 0.42f
-                val outSpeed = if (burst) 2.2f + random.nextFloat() * 2.2f else 1.25f + random.nextFloat() * 1.25f
-                vx = side * outSpeed
-                vy = -0.25f - random.nextFloat() * 0.75f + spawnY * 0.45f
-            } else {
-                val sideAngle = (if (side > 0f) 0f else PI.toFloat()) + (random.nextFloat() * 2f - 1f) * 0.55f
-                val startRadius = 2.05f + random.nextFloat() * 1.05f
-                spawnX = cos(sideAngle) * startRadius
-                spawnY = sin(sideAngle) * startRadius
-                val speed = if (burst) 2.2f + random.nextFloat() * 3.1f else 0.95f + random.nextFloat() * 1.65f
-                vx = cos(sideAngle) * speed + side * 0.35f
-                vy = sin(sideAngle) * speed - 0.65f
-            }
-        } else if (isFlame) {
-            // Subtle rising wispy heat streaks near upper/lower crown
-            spawnX = (random.nextFloat() * 2f - 1f) * 1.25f
-            spawnY = -3.10f + abs(spawnX) * 0.75f + random.nextFloat() * 0.95f
-            vx = 0.25f + spawnX * 0.18f + (random.nextFloat() * 2f - 1f) * 0.45f
-            vy = -(if (burst) 1.75f + random.nextFloat() * 1.85f else 1.05f + random.nextFloat() * 1.15f)
-        } else {
-            val angle = random.nextFloat() * (2f * PI.toFloat())
-            val startRadius = 1.25f + random.nextFloat() * 2.45f
-            spawnX = cos(angle) * startRadius
-            spawnY = sin(angle) * startRadius - 0.25f
-            val speed = if (burst) 2.0f + random.nextFloat() * 3.1f else 0.75f + random.nextFloat() * 1.45f
-            val outAngle = angle + (random.nextFloat() * 2f - 1f) * 0.45f
-            vx = cos(outAngle) * speed + 0.15f
-            vy = sin(outAngle) * speed - 1.10f
-        }
-        val flameAngleDeg = atan2(vy.toDouble(), vx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
+        val flameChance = (if (burst) 0.24f else 0.14f) + thermalStress * 0.18f
+        val isFlame = random.nextFloat() < flameChance
+        val base = emitterProfile.spawnSolarParticle(random, burst, isFlame)
         solarList.add(
-            SolarParticle(
-                x = spawnX,
-                y = spawnY,
-                vx = vx,
-                vy = vy,
-                size = if (isFlame) {
-                    (if (burst) 0.34f else 0.24f) + random.nextFloat() * 0.18f
-                } else {
-                    0.016f + random.nextFloat() * 0.028f
-                },
-                angleDeg = flameAngleDeg,
-                alpha = if (burst) 0.92f else 0.70f + random.nextFloat() * 0.26f,
-                age = 0f,
-                duration = if (isFlame) 0.45f + random.nextFloat() * 0.35f else 0.80f + random.nextFloat() * 0.65f,
-                kind = if (isFlame) SolarParticleKind.FLAME else SolarParticleKind.EMBER,
-                seed = random.nextInt(),
-            )
+            if (thermalStress > 0.06f) {
+                base.copy(
+                    vx = base.vx * (1f + thermalStress * 0.28f),
+                    vy = base.vy * (1f + thermalStress * 0.35f),
+                    size = base.size * (1f + thermalStress * 0.20f),
+                )
+            } else {
+                base
+            }
         )
     }
 
@@ -1886,59 +2013,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         if (solarList.size >= MAX_SOLAR_PARTICLES) {
             solarList.removeAt(0)
         }
-        val roll = random.nextFloat()
-        val spawnX: Float
-        val spawnY: Float
-        val vx: Float
-        val vy: Float
-        when {
-            activeShellStyle == GhostShellStyle.SPHERE && roll < 0.74f -> {
-                val side = if (random.nextBoolean()) 1f else -1f
-                spawnX = side * (2.65f + random.nextFloat() * 0.65f)
-                spawnY = (random.nextFloat() * 2f - 1f) * 0.45f
-                vx = side * (0.95f + random.nextFloat() * (if (burst) 1.55f else 0.85f))
-                vy = -(if (burst) 1.35f + random.nextFloat() * 1.25f else 0.65f + random.nextFloat() * 0.85f)
-            }
-            // Mostly billowing upward from the top crown fire & shoulders
-            roll < 0.68f -> {
-                val u = random.nextFloat() * 2f - 1f
-                spawnX = u * 1.45f
-                spawnY = -3.25f + abs(u) * 0.72f - random.nextFloat() * 0.55f
-                vx = 0.32f + u * 0.22f + (random.nextFloat() * 2f - 1f) * (if (burst) 0.75f else 0.35f)
-                vy = -(if (burst) 1.65f + random.nextFloat() * 1.55f else 0.95f + random.nextFloat() * 0.95f)
-            }
-            // Curling smoke rising off active scorch marks
-            roll < 0.86f && scorchList.isNotEmpty() -> {
-                val mark = scorchList[random.nextInt(scorchList.size)]
-                val signX = if (mark.zone == ScorchZone.LEFT_WING) -1f else 1f
-                spawnX = mark.x * signX + (random.nextFloat() * 2f - 1f) * 0.25f
-                spawnY = mark.y + (random.nextFloat() * 2f - 1f) * 0.20f
-                vx = 0.24f + signX * 0.18f + (random.nextFloat() * 2f - 1f) * 0.28f
-                vy = -(if (burst) 1.35f + random.nextFloat() * 1.15f else 0.75f + random.nextFloat() * 0.75f)
-            }
-            // Soft trailing smoke off the bottom tail / lower edge
-            else -> {
-                spawnX = (random.nextFloat() * 2f - 1f) * 0.85f
-                spawnY = 3.15f + random.nextFloat() * 0.55f
-                vx = 0.22f + (random.nextFloat() * 2f - 1f) * 0.42f
-                vy = if (burst) 0.85f + random.nextFloat() * 0.95f else 0.35f + random.nextFloat() * 0.65f
-            }
-        }
-        solarList.add(
-            SolarParticle(
-                x = spawnX,
-                y = spawnY,
-                vx = vx,
-                vy = vy,
-                size = (if (burst) 0.72f else 0.58f) + random.nextFloat() * (if (burst) 0.55f else 0.44f),
-                angleDeg = random.nextFloat() * 360f,
-                alpha = if (burst) 0.92f else 0.74f + random.nextFloat() * 0.20f,
-                age = 0f,
-                duration = if (burst) 1.00f + random.nextFloat() * 0.45f else 0.95f + random.nextFloat() * 0.48f,
-                kind = SolarParticleKind.SMOKE,
-                seed = random.nextInt(),
-            )
-        )
+        solarList.add(emitterProfile.spawnSmokePuff(random, burst, scorchList))
     }
 
     private fun updateSolarParticles(elapsed: Float) {
@@ -1946,6 +2021,9 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         val iterator = solarList.listIterator()
         val drag = exp(-1.25f * elapsed)
         val smokeDrag = exp(-0.85f * elapsed)
+        val heatUpdraft = 1f + thermalStress * 0.85f
+        val heatTurbulence = 1f + thermalStress * 0.90f
+        val plumeFlickerFreq = 26f + thermalStress * 18f
         while (iterator.hasNext()) {
             val particle = iterator.next()
             val nextAge = particle.age + elapsed
@@ -1957,14 +2035,14 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                 val isPlume = particle.kind == SolarParticleKind.TOP_PLUME
                 val isSmoke = particle.kind == SolarParticleKind.SMOKE
                 val nextVx = if (isSmoke) {
-                    particle.vx * smokeDrag + sin(nextAge * 4.2f + particle.seed) * 0.42f * elapsed
+                    particle.vx * smokeDrag + sin(nextAge * 4.2f + particle.seed) * 0.42f * heatTurbulence * elapsed
                 } else {
-                    particle.vx * drag + (if (isEmber) sin(nextAge * 9f + particle.seed) * 0.35f * elapsed else 0f)
+                    particle.vx * drag + (if (isEmber) sin(nextAge * (9f + thermalStress * 5f) + particle.seed) * 0.35f * heatTurbulence * elapsed else 0f)
                 }
                 val nextVy = if (isSmoke) {
-                    particle.vy * smokeDrag - 0.52f * elapsed
+                    particle.vy * smokeDrag - 0.52f * (1f + thermalStress * 0.45f) * elapsed
                 } else {
-                    particle.vy * drag - (if (isPlume) 1.55f else if (isEmber) 1.65f else 1.35f) * elapsed
+                    particle.vy * drag - (if (isPlume) 1.55f else if (isEmber) 1.65f else 1.35f) * heatUpdraft * elapsed
                 }
                 val nextX = particle.x + nextVx * elapsed
                 val nextY = particle.y + nextVy * elapsed
@@ -1975,13 +2053,13 @@ internal class EyeMotion(private val random: Random = Random.Default) {
                     else -> 1f - (p - 0.18f) / 0.82f
                 }.coerceIn(0f, 1f)
                 val flicker = if (isPlume) {
-                    0.72f + 0.28f * sin(nextAge * 26f + particle.seed)
+                    0.72f + 0.28f * sin(nextAge * plumeFlickerFreq + particle.seed)
                 } else {
                     1f
                 }
                 val nextAngle = when {
                     isSmoke -> (particle.angleDeg + (if (particle.seed % 2 == 0) 24f else -24f) * elapsed) % 360f
-                    isPlume -> particle.angleDeg + sin(nextAge * 14f + particle.seed) * 18f * elapsed
+                    isPlume -> particle.angleDeg + sin(nextAge * (14f + thermalStress * 8f) + particle.seed) * 18f * heatTurbulence * elapsed
                     else -> atan2(nextVy.toDouble(), nextVx.toDouble()).toFloat() * (180f / PI.toFloat()) + 90f
                 }
                 iterator.set(
@@ -2008,6 +2086,10 @@ internal class EyeMotion(private val random: Random = Random.Default) {
     private companion object {
         const val MAX_GAZE = 0.24f
         const val HOLD_MILLIS = 4_000L
+        const val EYE_TRACK_HOLD_MILLIS = 750L
+        const val EYE_TRACK_BLEND_RATE = 11.5f
+        const val EYE_TRACK_BLINK_THRESHOLD = 0.68f
+        const val EYE_TRACK_BLINK_COOLDOWN_MILLIS = 650L
         const val FOCUS_DURATION_MILLIS = 850L
         const val STRETCH_DURATION_MILLIS = 1_100L
         const val GYRO_DEADZONE = 0.18f
@@ -2019,6 +2101,12 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         const val UNLOCK_HOLD_MILLIS = 320L
         const val UNLOCK_DECAY_RATE = 2.6f
         const val UNLOCK_EXPIRE_MILLIS = 1_500L
+        const val NOTIFICATION_HOLD_MILLIS = 260L
+        const val NOTIFICATION_DECAY_RATE = 2.8f
+        const val NOTIFICATION_EXPIRE_MILLIS = 3_000L
+        const val NOTIFICATION_GLANCE_DURATION_MILLIS = 1_650L
+        const val NOTIFICATION_GLANCE_BLEND_RATE = 10.5f
+        const val NOTIFICATION_PING_DURATION_SEC = 1.15f
         const val RUST_BUILDUP_RATE = 1f / 25f
         const val RUST_SHED_RATE = 1.6f
         const val FROST_BUILDUP_RATE = 1f / 25f
@@ -2042,7 +2130,7 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         const val MAX_COSMIC_MOTES = 60
         const val MAX_FLORA_PARTICLES = 64
         const val MAX_SCORCH_MARKS = 18
-        const val MAX_SOLAR_PARTICLES = 84
+        const val MAX_SOLAR_PARTICLES = 120
         const val FLAKE_GRAVITY = 11.5f
         const val FLAKE_FADE_RATE = 0.95f
         const val SHARD_FADE_RATE = 0.85f
@@ -2063,5 +2151,9 @@ internal class EyeMotion(private val random: Random = Random.Default) {
         const val SPIN_ACCEL_RATE = 3.2f
         const val SPIN_COAST_RATE = 2.4f
         const val SETTLE_SPEED_THRESHOLD = 90f
+        const val FEMALE_CURIOUS_TILT_MAX_DEG = 4.8f
+        const val FEMALE_IDLE_SWAY_DEG = 1.4f
+        const val FEMALE_IRIS_BASE_DEG_PER_SEC = 16.2f
+        const val FEMALE_IRIS_FLARE_EXTRA_DEG_PER_SEC = 28.0f
     }
 }

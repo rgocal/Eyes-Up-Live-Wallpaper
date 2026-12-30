@@ -31,13 +31,10 @@ import com.gocalsd.eyesUpLive.retina.SurgeArc
 import com.gocalsd.eyesUpLive.retina.SurgeSpark
 import com.gocalsd.eyesUpLive.settings.EyeEffect
 import com.gocalsd.eyesUpLive.settings.GhostSettings
-import com.gocalsd.eyesUpLive.shellEffects.CosmicShellEffect
-import com.gocalsd.eyesUpLive.shellEffects.FloraShellEffect
-import com.gocalsd.eyesUpLive.shellEffects.FrostShellEffect
-import com.gocalsd.eyesUpLive.shellEffects.RustShellEffect
+import com.gocalsd.eyesUpLive.shell.motion.SphereShellMotion
+import com.gocalsd.eyesUpLive.shell.profile.SphereEmitterProfile
 import com.gocalsd.eyesUpLive.shellEffects.ShellEffectUtils
-import com.gocalsd.eyesUpLive.shellEffects.SolarShellEffect
-import com.gocalsd.eyesUpLive.shellEffects.SurgeShellEffect
+import com.gocalsd.eyesUpLive.shellEffects.ShellEffectsPipeline
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -47,7 +44,7 @@ import kotlin.math.sin
  * counter-rotating gimbal rings, and layered top/bottom polar caps.
  *
  * ### Internal Architecture
- * - **Kinematics**: Evaluates [SphereShellMotion.at] so the 4 outer quadrants expand radially and
+ * - **Kinematics**: Evaluates [com.gocalsd.eyesUpLive.shell.motion.SphereShellMotion.at] so the 4 outer quadrants expand radially and
  *   open/close equatorial seams while the top/bottom polar caps animate strictly along Y on a
  *   staggered upper-layer phase.
  * - **Two-Pass Layering**:
@@ -60,12 +57,7 @@ import kotlin.math.sin
  *   secondary bands with dynamic glow, flashlight beam scatter, and active [EyeEffect] animations.
  */
 class SphereGhostShell : GhostShell {
-    private val rustEffect = RustShellEffect()
-    private val frostEffect = FrostShellEffect()
-    private val surgeEffect = SurgeShellEffect()
-    private val cosmicEffect = CosmicShellEffect()
-    private val floraEffect = FloraShellEffect()
-    private val solarEffect = SolarShellEffect()
+    private val effects = ShellEffectsPipeline()
 
     override fun draw(
         canvas: Canvas, center: PointF, radius: Float, paint: Paint,
@@ -144,18 +136,27 @@ class SphereGhostShell : GhostShell {
                     paint.shader = null
                 }
 
-                if (clampedFrost > 0.02f) {
-                    frostEffect.drawAura(this, paint, shimmer, clampedFrost)
-                }
-                if (clampedCosmic > 0.01f) {
-                    cosmicEffect.drawAura(this, paint, shimmer, primaryColor, clampedCosmic, clampedCosmicFlare)
-                }
-                if (clampedFlora > 0.02f) {
-                    floraEffect.drawAura(this, paint, shimmer, clampedFlora, clampedFloraFlare)
-                }
+                effects.drawBackAurasAndStatic(
+                    canvas = this,
+                    paint = paint,
+                    shimmer = shimmer,
+                    flare = clampedFlare,
+                    flareColor = flareColor,
+                    primaryColor = primaryColor,
+                    frostLevel = clampedFrost,
+                    surgeLevel = clampedSurge,
+                    effectiveSurgeFlare = effectiveSurgeFlare,
+                    chargingSurgeFlare = clampedChargingSurge,
+                    surgeArcs = surgeArcs,
+                    cosmicLevel = clampedCosmic,
+                    cosmicFlare = clampedCosmicFlare,
+                    floraLevel = clampedFlora,
+                    floraFlare = clampedFloraFlare,
+                    solarLevel = clampedSolar,
+                    solarFlare = clampedSolarFlare,
+                )
                 if (clampedSolar > 0.01f) {
-                    solarEffect.drawAura(this, paint, shimmer, clampedSolar, clampedSolarFlare)
-                    solarEffect.drawSphereSideBackFlames(
+                    effects.solar.drawSphereSideBackFlames(
                         this,
                         paint,
                         shimmer,
@@ -165,15 +166,6 @@ class SphereGhostShell : GhostShell {
                         motion.quadrantExpand,
                         solarParticles,
                     )
-                }
-                if (clampedSurge > 0.01f) {
-                    surgeEffect.drawBackStatic(
-                        this, paint, shimmer, flareColor, clampedSurge, effectiveSurgeFlare,
-                        surgeArcs.filter { !it.foreground },
-                    )
-                    if (clampedChargingSurge > 0.02f) {
-                        surgeEffect.drawChargingBackField(this, paint, shimmer, flareColor, clampedChargingSurge, clampedFlare)
-                    }
                 }
 
                 // Rear orbital hemisphere silhouette (counter-rotates smoothly rather than flipping)
@@ -294,65 +286,25 @@ class SphereGhostShell : GhostShell {
                 }
 
                 // Core sphere housing
-                val coreRadius = 1.6f
-                paint.style = Paint.Style.FILL
-                paint.color = Color.WHITE
-                paint.shader = RadialGradient(
-                    -coreRadius * 0.3f, -coreRadius * 0.3f, coreRadius * 1.3f,
-                    intArrayOf(0xff788b99.toInt(), 0xff25323a.toInt(), 0xff04070a.toInt()),
-                    floatArrayOf(0f, 0.4f, 1f),
-                    Shader.TileMode.CLAMP,
+                effects.drawCoreHousingWithEffects(
+                    canvas = this,
+                    paint = paint,
+                    shimmer = shimmer,
+                    primaryColor = primaryColor,
+                    flareColor = flareColor,
+                    rustLevel = clampedRust,
+                    frostLevel = clampedFrost,
+                    surgeLevel = clampedSurge,
+                    effectiveSurgeFlare = effectiveSurgeFlare,
+                    surgeArcs = surgeArcs,
+                    cosmicLevel = clampedCosmic,
+                    cosmicFlare = clampedCosmicFlare,
+                    floraLevel = clampedFlora,
+                    floraFlare = clampedFloraFlare,
+                    solarLevel = clampedSolar,
+                    solarFlare = clampedSolarFlare,
+                    scorchMarks = scorchMarks,
                 )
-                drawCircle(0f, 0f, coreRadius, paint)
-
-                paint.shader = null
-                paint.style = Paint.Style.STROKE
-                paint.color = 0x8004070a.toInt()
-                paint.strokeWidth = 0.02f
-                drawCircle(0f, 0f, coreRadius * 0.85f, paint)
-                drawLine(-coreRadius, 0f, coreRadius, 0f, paint)
-                drawLine(0f, -coreRadius, 0f, coreRadius, paint)
-
-                if (clampedRust > 0.01f) {
-                    rustEffect.drawCore(this, paint, coreRadius, clampedRust)
-                }
-                if (clampedFrost > 0.01f) {
-                    frostEffect.drawCore(this, paint, coreRadius, clampedFrost)
-                }
-                if (clampedSurge > 0.01f) {
-                    surgeEffect.drawCore(this, paint, coreRadius, flareColor, clampedSurge, effectiveSurgeFlare, surgeArcs)
-                }
-                if (clampedCosmic > 0.01f) {
-                    cosmicEffect.drawCore(this, paint, coreRadius, shimmer, primaryColor, clampedCosmic, clampedCosmicFlare)
-                }
-                if (clampedFlora > 0.01f) {
-                    floraEffect.drawCore(this, paint, coreRadius, shimmer, clampedFlora, clampedFloraFlare)
-                }
-                if (clampedSolar > 0.01f) {
-                    solarEffect.drawCore(this, paint, coreRadius, clampedSolar, clampedSolarFlare, scorchMarks.filter { it.zone == ScorchZone.CORE })
-                }
-
-                // Ocular bezel
-                paint.shader = null
-                paint.style = Paint.Style.FILL
-                paint.color = 0xff1a222a.toInt()
-                drawCircle(0f, 0f, 1.14f, paint)
-                paint.style = Paint.Style.STROKE
-                paint.color = when {
-                    clampedCosmic > 0.01f -> ShellEffectUtils.blendColor(0xff5b6872.toInt(), 0xffa6e4ff.toInt(), clampedCosmic * (0.55f + 0.3f * clampedCosmicFlare))
-                    clampedFlora > 0.01f -> ShellEffectUtils.blendColor(0xff5b6872.toInt(), 0xff4b8744.toInt(), clampedFlora * 0.42f)
-                    clampedSolar > 0.01f -> ShellEffectUtils.blendColor(0xff5b6872.toInt(), 0xffff922b.toInt(), clampedSolar * (0.35f + 0.45f * clampedSolarFlare))
-                    else -> 0xff5b6872.toInt()
-                }
-                paint.strokeWidth = 0.09f
-                drawCircle(0f, 0f, 1.13f, paint)
-                paint.color = if (clampedCosmic > 0.01f) {
-                    ShellEffectUtils.blendColor(0xff303e48.toInt(), 0xff62b6ea.toInt(), clampedCosmic * 0.45f)
-                } else {
-                    0xff303e48.toInt()
-                }
-                paint.strokeWidth = 0.04f
-                drawCircle(0f, 0f, 1.02f, paint)
             } finally {
                 paint.shader = null
                 paint.style = Paint.Style.FILL
@@ -437,36 +389,30 @@ class SphereGhostShell : GhostShell {
                     scorchMarks = scorchMarks.filter { it.zone == ScorchZone.BOTTOM_PLATE },
                 )
 
-                if (clampedFrost > 0.04f) {
-                    frostEffect.drawEyeOverhang(this, paint, clampedFrost)
-                }
-                if (clampedSurge > 0.01f) {
-                    if (clampedChargingSurge > 0.02f) {
-                        surgeEffect.drawSphereChargingForegroundCage(this, paint, shimmer, flareColor, clampedChargingSurge, clampedFlare)
-                    }
-                    surgeEffect.drawStaticArcs(
-                        this, paint, flareColor, clampedSurge, effectiveSurgeFlare,
-                        surgeArcs.filter { it.foreground },
-                    )
-                }
-                if (rustFlakes.isNotEmpty()) {
-                    rustEffect.drawFlakes(this, paint, rustFlakes)
-                }
-                if (frostParticles.isNotEmpty()) {
-                    frostEffect.drawParticles(this, paint, frostParticles)
-                }
-                if (surgeSparks.isNotEmpty()) {
-                    surgeEffect.drawSparks(this, paint, flareColor, surgeSparks)
-                }
-                if (cosmicMotes.isNotEmpty()) {
-                    cosmicEffect.drawMotes(this, paint, shimmer, cosmicMotes, clampedCosmicFlare)
-                }
-                if (floraParticles.isNotEmpty()) {
-                    floraEffect.drawParticles(this, paint, floraParticles)
-                }
-                if (solarParticles.isNotEmpty()) {
-                    solarEffect.drawParticles(this, paint, solarParticles)
-                }
+                effects.drawForegroundParticlesAndArcs(
+                    canvas = this,
+                    paint = paint,
+                    shimmer = shimmer,
+                    flareColor = flareColor,
+                    rustFlakes = rustFlakes,
+                    frostLevel = clampedFrost,
+                    frostParticles = frostParticles,
+                    surgeLevel = clampedSurge,
+                    effectiveSurgeFlare = effectiveSurgeFlare,
+                    chargingSurgeFlare = clampedChargingSurge,
+                    chargingCageNodes = if (clampedSurge > 0.01f && clampedChargingSurge > 0.02f) {
+                        SphereEmitterProfile.chargingCageNodes(shimmer, clampedFlare, clampedChargingSurge)
+                    } else {
+                        emptyList()
+                    },
+                    surgeSparks = surgeSparks,
+                    surgeArcs = surgeArcs,
+                    cosmicFlare = clampedCosmicFlare,
+                    cosmicMotes = cosmicMotes,
+                    floraParticles = floraParticles,
+                    solarParticles = solarParticles,
+                    cageSegments = 5,
+                )
             } finally {
                 paint.shader = null
                 paint.style = Paint.Style.FILL
@@ -603,7 +549,7 @@ class SphereGhostShell : GhostShell {
             )
 
             if (cosmicLevel > 0.01f) {
-                cosmicEffect.drawSphereQuadrant(
+                effects.cosmic.drawSphereQuadrant(
                     canvas = this,
                     paint = paint,
                     quadrant = plate,
@@ -634,19 +580,19 @@ class SphereGhostShell : GhostShell {
             paint.style = Paint.Style.FILL
 
             if (rustLevel > 0.01f) {
-                rustEffect.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, rustLevel)
+                effects.rust.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, rustLevel)
             }
             if (frostLevel > 0.01f) {
-                frostEffect.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, frostLevel, sweepAngleDeg = sweepAngle)
+                effects.frost.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, frostLevel, sweepAngleDeg = sweepAngle)
             }
             if (surgeLevel > 0.01f) {
-                surgeEffect.drawRim(this, paint, plate, surgeColor, surgeLevel, surgeFlare)
+                effects.surge.drawRim(this, paint, plate, surgeColor, surgeLevel, surgeFlare)
             }
             if (floraLevel > 0.01f) {
-                floraEffect.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, shimmer, floraLevel, floraFlare)
+                effects.flora.drawSphereQuadrant(this, paint, plate, midAngle, spec.index, shimmer, floraLevel, floraFlare)
             }
             if (solarLevel > 0.01f) {
-                solarEffect.drawSphereQuadrant(this, paint, plate, solarLevel, solarFlare, scorchMarks)
+                effects.solar.drawSphereQuadrant(this, paint, plate, solarLevel, solarFlare, scorchMarks)
             }
         }
     }
@@ -708,7 +654,7 @@ class SphereGhostShell : GhostShell {
             drawSecondaryInlay(this, paint, keystone, secondaryColor, rustLevel, frostLevel, cosmicLevel, seedOffset = if (isTop) 73 else 97)
 
             if (cosmicLevel > 0.01f) {
-                cosmicEffect.drawSphereCap(this, paint, cap, isTop, shimmer, primaryColor, cosmicLevel, cosmicFlare)
+                effects.cosmic.drawSphereCap(this, paint, cap, isTop, shimmer, primaryColor, cosmicLevel, cosmicFlare)
             } else {
                 canvas.withClip(cap) {
                     paint.shader = null
@@ -731,19 +677,19 @@ class SphereGhostShell : GhostShell {
             paint.style = Paint.Style.FILL
 
             if (rustLevel > 0.01f) {
-                rustEffect.drawSphereCap(this, paint, cap, isTop, rustLevel)
+                effects.rust.drawSphereCap(this, paint, cap, isTop, rustLevel)
             }
             if (frostLevel > 0.01f) {
-                frostEffect.drawSphereCap(this, paint, cap, isTop, frostLevel)
+                effects.frost.drawSphereCap(this, paint, cap, isTop, frostLevel)
             }
             if (surgeLevel > 0.01f) {
-                surgeEffect.drawRim(this, paint, cap, surgeColor, surgeLevel, surgeFlare)
+                effects.surge.drawRim(this, paint, cap, surgeColor, surgeLevel, surgeFlare)
             }
             if (floraLevel > 0.01f) {
-                floraEffect.drawSphereCap(this, paint, cap, isTop, shimmer, floraLevel, floraFlare)
+                effects.flora.drawSphereCap(this, paint, cap, isTop, shimmer, floraLevel, floraFlare)
             }
             if (solarLevel > 0.01f) {
-                solarEffect.drawPlate(this, paint, cap, solarLevel, solarFlare, scorchMarks)
+                effects.solar.drawPlate(this, paint, cap, solarLevel, solarFlare, scorchMarks)
             }
         }
     }
@@ -798,7 +744,7 @@ class SphereGhostShell : GhostShell {
         canvas.drawPath(path, paint)
         paint.style = Paint.Style.FILL
         if (cosmicLevel > 0.05f) {
-            cosmicEffect.drawTrimWeather(canvas, paint, path, cosmicLevel, seedOffset = seedOffset)
+            effects.cosmic.drawTrimWeather(canvas, paint, path, cosmicLevel, seedOffset = seedOffset)
         }
     }
 

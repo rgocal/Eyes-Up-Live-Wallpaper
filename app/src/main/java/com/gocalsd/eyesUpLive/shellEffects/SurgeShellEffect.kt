@@ -255,82 +255,25 @@ class SurgeShellEffect {
         chargingSurgeFlare: Float,
         flare: Float,
     ) {
-        val r = Color.red(surgeColor)
-        val g = Color.green(surgeColor)
-        val b = Color.blue(surgeColor)
-        val plasmaCore = ShellEffectUtils.blendColor(surgeColor, Color.WHITE, 0.80f)
-        val pr = Color.red(plasmaCore)
-        val pg = Color.green(plasmaCore)
-        val pb = Color.blue(plasmaCore)
-        val seedTick = (shimmer * 28f).toInt()
-
         val tipReach = 3.55f + flare * 0.45f + chargingSurgeFlare * 0.38f
         val spinRad = Math.toRadians((10.0 * chargingSurgeFlare) + sin(shimmer * 22.0 * PI) * 2.5 * chargingSurgeFlare)
-        val tips = Array(4) { i ->
+        val tips = List(4) { i ->
             val angle = -PI / 2.0 + i * (PI / 2.0) + spinRad
-            PointF(
-                (tipReach * cos(angle)).toFloat(),
-                (tipReach * sin(angle)).toFloat(),
-            )
+            PointF((tipReach * cos(angle)).toFloat(), (tipReach * sin(angle)).toFloat())
         }
-
-        val prevCap = paint.strokeCap
-        val prevJoin = paint.strokeJoin
-        paint.shader = null
-        paint.style = Paint.Style.STROKE
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeJoin = Paint.Join.BEVEL
-
-        for (i in 0 until 4) {
-            val from = tips[i]
-            val to = tips[(i + 1) % 4]
-            val pulse = 0.55f + 0.45f * sin(shimmer * 20.0 * PI + i * 1.57).toFloat()
-            val strength = (chargingSurgeFlare * pulse).coerceIn(0f, 1f)
-            if (strength <= 0.05f) continue
-
-            val arcPath = Path()
-            ShellEffectUtils.appendJaggedBolt(
-                arcPath,
-                from.x, from.y, to.x, to.y,
-                segments = 6,
-                jitter = 0.24f + 0.16f * chargingSurgeFlare,
-                seed = seedTick * 19 + i * 47,
-            )
-
-            paint.strokeWidth = 0.075f * strength + 0.02f
-            paint.color = Color.argb((80f * strength).toInt().coerceIn(0, 255), r, g, b)
-            canvas.drawPath(arcPath, paint)
-
-            paint.strokeWidth = 0.020f
-            paint.color = Color.argb((225f * strength).toInt().coerceIn(0, 255), r, g, b)
-            canvas.drawPath(arcPath, paint)
-
-            paint.strokeWidth = 0.008f
-            paint.color = Color.argb((240f * strength).toInt().coerceIn(0, 255), pr, pg, pb)
-            canvas.drawPath(arcPath, paint)
-        }
-
-        // Glowing discharge nodes at the 4 flared armor tips
-        paint.style = Paint.Style.FILL
-        paint.color = Color.WHITE
-        for (i in 0 until 4) {
-            val tip = tips[i]
-            val nodeRadius = 0.26f + 0.18f * chargingSurgeFlare
-            paint.shader = RadialGradient(
-                tip.x, tip.y, nodeRadius,
-                intArrayOf(
-                    Color.argb((195f * chargingSurgeFlare).toInt().coerceIn(0, 255), pr, pg, pb),
-                    Color.argb((110f * chargingSurgeFlare).toInt().coerceIn(0, 255), r, g, b),
-                    Color.argb(0, r, g, b),
-                ),
-                floatArrayOf(0f, 0.45f, 1f),
-                Shader.TileMode.CLAMP,
-            )
-            canvas.drawCircle(tip.x, tip.y, nodeRadius, paint)
-        }
-        paint.shader = null
-        paint.strokeCap = prevCap
-        paint.strokeJoin = prevJoin
+        drawChargingNodeCage(
+            canvas = canvas,
+            paint = paint,
+            shimmer = shimmer,
+            surgeColor = surgeColor,
+            chargingSurgeFlare = chargingSurgeFlare,
+            nodes = tips,
+            segments = 6,
+            jitter = 0.24f + 0.16f * chargingSurgeFlare,
+            baseStrokeWidth = 0.075f,
+            coreStrokeWidth = 0.020f,
+            nodeGlowRadius = 0.26f + 0.18f * chargingSurgeFlare,
+        )
     }
 
     /**
@@ -344,6 +287,45 @@ class SurgeShellEffect {
         chargingSurgeFlare: Float,
         flare: Float,
     ) {
+        val nodeReach = 3.08f + flare * 0.36f + chargingSurgeFlare * 0.30f
+        val nodeAngles = listOf(-90f, -15f, 15f, 90f, 165f, 195f)
+        val spinOffset = 10f * chargingSurgeFlare + sin(shimmer * 22.0 * PI).toFloat() * 2.5f * chargingSurgeFlare
+        val nodes = nodeAngles.map { deg ->
+            val rad = Math.toRadians((deg + spinOffset).toDouble())
+            PointF((nodeReach * cos(rad)).toFloat(), (nodeReach * sin(rad)).toFloat())
+        }
+        drawChargingNodeCage(
+            canvas = canvas,
+            paint = paint,
+            shimmer = shimmer,
+            surgeColor = surgeColor,
+            chargingSurgeFlare = chargingSurgeFlare,
+            nodes = nodes,
+            segments = 5,
+            jitter = 0.18f + 0.14f * chargingSurgeFlare,
+            baseStrokeWidth = 0.070f,
+            coreStrokeWidth = 0.019f,
+            nodeGlowRadius = 0.22f + 0.16f * chargingSurgeFlare,
+        )
+    }
+
+    /**
+     * Generic charging plasma cage arcing sequentially across an arbitrary perimeter [nodes] loop.
+     */
+    fun drawChargingNodeCage(
+        canvas: Canvas,
+        paint: Paint,
+        shimmer: Float,
+        surgeColor: Int,
+        chargingSurgeFlare: Float,
+        nodes: List<PointF>,
+        segments: Int = 5,
+        jitter: Float = 0.20f + 0.14f * chargingSurgeFlare,
+        baseStrokeWidth: Float = 0.072f,
+        coreStrokeWidth: Float = 0.019f,
+        nodeGlowRadius: Float = 0.22f + 0.16f * chargingSurgeFlare,
+    ) {
+        if (nodes.size < 2) return
         val r = Color.red(surgeColor)
         val g = Color.green(surgeColor)
         val b = Color.blue(surgeColor)
@@ -352,14 +334,7 @@ class SurgeShellEffect {
         val pg = Color.green(plasmaCore)
         val pb = Color.blue(plasmaCore)
         val seedTick = (shimmer * 28f).toInt()
-
-        val nodeReach = 3.08f + flare * 0.36f + chargingSurgeFlare * 0.30f
-        val nodeAngles = listOf(-90f, -15f, 15f, 90f, 165f, 195f)
-        val spinOffset = 10f * chargingSurgeFlare + sin(shimmer * 22.0 * PI).toFloat() * 2.5f * chargingSurgeFlare
-        val nodes = nodeAngles.map { deg ->
-            val rad = Math.toRadians((deg + spinOffset).toDouble())
-            PointF((nodeReach * cos(rad)).toFloat(), (nodeReach * sin(rad)).toFloat())
-        }
+        val phaseStep = (2.0 * PI) / nodes.size
 
         val prevCap = paint.strokeCap
         val prevJoin = paint.strokeJoin
@@ -371,7 +346,7 @@ class SurgeShellEffect {
         for (i in nodes.indices) {
             val from = nodes[i]
             val to = nodes[(i + 1) % nodes.size]
-            val pulse = 0.55f + 0.45f * sin(shimmer * 20.0 * PI + i * 1.05).toFloat()
+            val pulse = 0.55f + 0.45f * sin(shimmer * 20.0 * PI + i * phaseStep).toFloat()
             val strength = (chargingSurgeFlare * pulse).coerceIn(0f, 1f)
             if (strength <= 0.05f) continue
 
@@ -379,16 +354,16 @@ class SurgeShellEffect {
             ShellEffectUtils.appendJaggedBolt(
                 arcPath,
                 from.x, from.y, to.x, to.y,
-                segments = 5,
-                jitter = 0.18f + 0.14f * chargingSurgeFlare,
+                segments = segments,
+                jitter = jitter,
                 seed = seedTick * 19 + i * 47,
             )
 
-            paint.strokeWidth = 0.070f * strength + 0.02f
+            paint.strokeWidth = baseStrokeWidth * strength + 0.02f
             paint.color = Color.argb((80f * strength).toInt().coerceIn(0, 255), r, g, b)
             canvas.drawPath(arcPath, paint)
 
-            paint.strokeWidth = 0.019f
+            paint.strokeWidth = coreStrokeWidth
             paint.color = Color.argb((225f * strength).toInt().coerceIn(0, 255), r, g, b)
             canvas.drawPath(arcPath, paint)
 
@@ -400,9 +375,8 @@ class SurgeShellEffect {
         paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
         for (node in nodes) {
-            val nodeRadius = 0.22f + 0.16f * chargingSurgeFlare
             paint.shader = RadialGradient(
-                node.x, node.y, nodeRadius,
+                node.x, node.y, nodeGlowRadius,
                 intArrayOf(
                     Color.argb((195f * chargingSurgeFlare).toInt().coerceIn(0, 255), pr, pg, pb),
                     Color.argb((110f * chargingSurgeFlare).toInt().coerceIn(0, 255), r, g, b),
@@ -411,7 +385,7 @@ class SurgeShellEffect {
                 floatArrayOf(0f, 0.45f, 1f),
                 Shader.TileMode.CLAMP,
             )
-            canvas.drawCircle(node.x, node.y, nodeRadius, paint)
+            canvas.drawCircle(node.x, node.y, nodeGlowRadius, paint)
         }
         paint.shader = null
         paint.strokeCap = prevCap

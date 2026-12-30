@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.gocalsd.eyesUpLive.settings.EyeEffect
+import com.gocalsd.eyesUpLive.settings.GhostGender
 import com.gocalsd.eyesUpLive.settings.GhostSettings
 import com.gocalsd.eyesUpLive.settings.GhostSettingsStore
 import com.gocalsd.eyesUpLive.settings.GhostShellStyle
@@ -43,11 +44,17 @@ class GhostSettingsStoreTest {
         )
         store1.awaitLoaded()
 
+        assertEquals(GhostGender.NEUTRAL, store1.settings.value.ghostGender)
+        assertFalse(store1.settings.value.eyeTrackingEnabled)
+        assertFalse(store1.settings.value.notificationAlertsEnabled)
         store1.update {
             it.copy(
                 eyeColor = 0xffff4757.toInt(),
+                ghostGender = GhostGender.FEMALE,
                 eyeFocusFlareEnabled = true,
                 eyeStretchEnabled = true,
+                eyeTrackingEnabled = true,
+                notificationAlertsEnabled = true,
                 eyeEffect = EyeEffect.ELECTRICAL_FIELD,
                 eyeEffectColor = 0xff4cff9f.toInt(),
                 shellStyle = GhostShellStyle.SPHERE,
@@ -76,8 +83,11 @@ class GhostSettingsStoreTest {
 
         val loaded = store2.settings.value
         assertEquals(0xffff4757.toInt(), loaded.eyeColor)
+        assertEquals(GhostGender.FEMALE, loaded.ghostGender)
         assertTrue(loaded.eyeFocusFlareEnabled)
         assertTrue(loaded.eyeStretchEnabled)
+        assertTrue(loaded.eyeTrackingEnabled)
+        assertTrue(loaded.notificationAlertsEnabled)
         assertEquals(EyeEffect.ELECTRICAL_FIELD, loaded.eyeEffect)
         assertEquals(0xff4cff9f.toInt(), loaded.eyeEffectColor)
         assertEquals(GhostShellStyle.SPHERE, loaded.shellStyle)
@@ -136,5 +146,34 @@ class GhostSettingsStoreTest {
         store.awaitIdle()
         assertTrue(store.settings.value.eyeFocusFlareEnabled)
         scope.coroutineContext[Job]?.cancelAndJoin()
+    }
+
+    @Test
+    fun allShellStyles_roundTripThroughDataStore(): Unit = runBlocking {
+        val file = File(tempFolder.root, "shell_styles.preferences_pb")
+        for (style in GhostShellStyle.entries) {
+            val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val writeDs = PreferenceDataStoreFactory.create(scope = writeScope) { file }
+            val writer = GhostSettingsStore(
+                dataStore = writeDs,
+                deleteBackground = {},
+                scope = writeScope,
+            )
+            writer.awaitLoaded()
+            writer.update { it.copy(shellStyle = style) }
+            writer.awaitIdle()
+            writeScope.coroutineContext[Job]?.cancelAndJoin()
+
+            val readScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val readDs = PreferenceDataStoreFactory.create(scope = readScope) { file }
+            val reader = GhostSettingsStore(
+                dataStore = readDs,
+                deleteBackground = {},
+                scope = readScope,
+            )
+            reader.awaitLoaded()
+            assertEquals(style, reader.settings.value.shellStyle)
+            readScope.coroutineContext[Job]?.cancelAndJoin()
+        }
     }
 }

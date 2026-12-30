@@ -92,6 +92,37 @@ class RustShellEffect {
         }
     }
 
+    /**
+     * Generic oxidation pass for any shell plate, ring segment, wing, or shard [segmentPath].
+     * Places deterministic rust clusters clipped cleanly inside the path bounds.
+     */
+    fun drawSegment(
+        canvas: Canvas,
+        paint: Paint,
+        segmentPath: Path,
+        rustLevel: Float,
+        seed: Int,
+        clusterCount: Int = 4,
+    ) {
+        if (rustLevel <= 0.01f) return
+        val bounds = android.graphics.RectF()
+        segmentPath.computeBounds(bounds, true)
+        if (bounds.isEmpty) return
+        val span = maxOf(bounds.width(), bounds.height()).coerceAtLeast(0.4f)
+        canvas.withClip(segmentPath) {
+            paint.shader = null
+            for (i in 0 until clusterCount) {
+                val u = 0.18f + 0.64f * ShellEffectUtils.surgeHash(seed, i, 11)
+                val v = 0.18f + 0.64f * ShellEffectUtils.surgeHash(seed, i, 23)
+                val cx = bounds.left + bounds.width() * u
+                val cy = bounds.top + bounds.height() * v
+                val maxR = (0.34f + 0.22f * ShellEffectUtils.surgeHash(seed, i, 37)) * (span / 1.8f).coerceIn(0.65f, 1.25f)
+                val threshold = (i * 0.09f).coerceAtMost(0.42f)
+                drawRustCluster(this, paint, cx, cy, maxR, rustLevel, threshold)
+            }
+        }
+    }
+
     fun drawCore(canvas: Canvas, paint: Paint, coreRadius: Float, rustLevel: Float) {
         val growth = ((rustLevel - 0.15f) / 0.85f).coerceIn(0f, 1f)
         if (growth <= 0.01f) return

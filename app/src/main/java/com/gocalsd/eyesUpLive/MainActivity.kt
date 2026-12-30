@@ -1,5 +1,6 @@
 package com.gocalsd.eyesUpLive
 
+import android.Manifest
 import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Intent
@@ -11,10 +12,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -47,6 +50,8 @@ import com.gocalsd.eyesUpLive.listeners.BatteryStatusListener
 import com.gocalsd.eyesUpLive.listeners.DeviceThermalListener
 import com.gocalsd.eyesUpLive.listeners.FlashlightListener
 import com.gocalsd.eyesUpLive.listeners.GyroSensorListener
+import com.gocalsd.eyesUpLive.listeners.NotificationAlertHub
+import com.gocalsd.eyesUpLive.listeners.SensorGazeListener
 import com.gocalsd.eyesUpLive.retina.EyeMotion
 import com.gocalsd.eyesUpLive.retina.GhostEye
 import com.gocalsd.eyesUpLive.settings.ApkInstallLaunchResult
@@ -104,6 +109,17 @@ class MainActivity : ComponentActivity() {
     private var updateDownloadJob: Job? = null
     private var currentReleaseCheckJob: Job? = null
 
+    private var pendingNotificationAccessGrant = false
+    private var pendingNotificationAccessAfterPostPerm = false
+
+    private val postNotificationsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        val openAccess = pendingNotificationAccessAfterPostPerm
+        pendingNotificationAccessAfterPostPerm = false
+        completeNotificationAlertsEnable(openAccessIfMissing = openAccess)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         otaState = OtaUiState(
@@ -127,12 +143,15 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val settings by settingsStore.settings.collectAsState()
+            val notificationAlertStatus by NotificationAlertHub.status.collectAsState()
+            val notificationAlertState by NotificationAlertHub.alertState.collectAsState()
             GhostTheme {
                 GhostWallpaperSetup(
                     settings = settings,
                     onUpdateSettings = settingsStore::update,
                     onResetSettings = {
                         settingsStore.reset()
+                        NotificationAlertHub.syncListenerState(this, enabled = false)
                         backgroundStatusMessage = null
                     },
                     onSetWallpaper = ::applyAndOpenWallpaperPicker,
@@ -150,6 +169,12 @@ class MainActivity : ComponentActivity() {
                     onOpenReleasePage = ::openReleaseUrl,
                     onGrantInstallPermission = ::openUnknownSourcesSettings,
                     onEnsureCurrentReleaseInfo = ::ensureCurrentReleaseInfo,
+                    onOpenAppSettings = ::openAppSettings,
+                    notificationAlertStatus = notificationAlertStatus,
+                    unreadNotificationCount = notificationAlertState.unreadCount,
+                    onToggleNotificationAlerts = ::toggleNotificationAlerts,
+                    onOpenNotificationAccess = ::openNotificationAccessSettings,
+                    onTestNotificationAlert = { NotificationAlertHub.triggerTestTransmission() },
                 )
             }
         }
@@ -165,6 +190,77 @@ class MainActivity : ComponentActivity() {
         ) {
             launchInstallerForFile(pendingApk)
         }
+        lifecycleScope.launch {
+            settingsStore.awaitLoaded()
+            val current = settingsStore.settings.value
+
+            if (pendingNotificationAccessGrant) {
+                pendingNotificationAccessGrant = false
+                if (NotificationAlertHub.hasNotificationListenerAccess(this@MainActivity)) {
+                    settingsStore.update { it.copy(notificationAlertsEnabled = true) }
+                    NotificationAlertHub.syncListenerState(this@MainActivity, enabled = true)
+                    NotificationAlertHub.triggerTestTransmission()
+                } else {
+                    NotificationAlertHub.syncListenerState(
+                        this@MainActivity,
+                        enabled = current.notificationAlertsEnabled,
+                    )
+                }
+            } else if (current.notificationAlertsEnabled) {
+                NotificationAlertHub.syncListenerState(this@MainActivity, enabled = true)
+            }
+        }
+    }
+
+    private fun toggleNotificationAlerts(enabled: Boolean) {
+        if (!enabled) {
+            pendingNotificationAccessGrant = false
+            pendingNotificationAccessAfterPostPerm = false
+            settingsStore.update { it.copy(notificationAlertsEnabled = false) }
+            NotificationAlertHub.syncListenerState(this, enabled = false)
+            return
+        }
+        // On Android 13+ (API 33), also request POST_NOTIFICATIONS runtime permission cleanly.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !NotificationAlertHub.hasPostNotificationsPermission(this)
+        ) {
+            pendingNotificationAccessAfterPostPerm = true
+            postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        completeNotificationAlertsEnable(openAccessIfMissing = true)
+    }
+
+    private fun completeNotificationAlertsEnable(openAccessIfMissing: Boolean) {
+        if (NotificationAlertHub.hasNotificationListenerAccess(this)) {
+            pendingNotificationAccessGrant = false
+            settingsStore.update { it.copy(notificationAlertsEnabled = true) }
+            NotificationAlertHub.syncListenerState(this, enabled = true)
+            NotificationAlertHub.triggerTestTransmission()
+        } else {
+            pendingNotificationAccessGrant = true
+            NotificationAlertHub.syncListenerState(this, enabled = true)
+            if (openAccessIfMissing) {
+                openNotificationAccessSettings()
+            }
+        }
+    }
+
+    private fun openNotificationAccessSettings() {
+        pendingNotificationAccessGrant = true
+        val primary = NotificationAlertHub.createNotificationAccessIntent(this)
+        val launched = runCatching { startActivity(primary) }.isSuccess
+        if (!launched) {
+            runCatching { startActivity(NotificationAlertHub.createNotificationAccessListIntent()) }
+        }
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        runCatching { startActivity(intent) }
     }
 
     private fun checkForUpdates() {
@@ -519,6 +615,12 @@ fun GhostEyePreview(
                 onShake = { intensity, now -> motion.onShake(intensity, now) },
             )
         }
+        val sensorGazeListener = remember(context, motion) {
+            SensorGazeListener(
+                context = context,
+                onGazeSample = { sample -> motion.onSensorGaze(sample) },
+            )
+        }
         val batteryListener = remember(context, motion) {
             BatteryStatusListener(
                 context = context,
@@ -571,6 +673,46 @@ fun GhostEyePreview(
                 flashlightListener.stop()
             }
         }
+
+        DisposableEffect(lifecycleOwner, settings.eyeTrackingEnabled, sensorGazeListener) {
+            fun syncSensorGaze(isResumed: Boolean) {
+                if (isResumed && settings.eyeTrackingEnabled) {
+                    sensorGazeListener.start()
+                } else {
+                    sensorGazeListener.stop()
+                    motion.clearEyeTracking()
+                }
+            }
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> syncSensorGaze(true)
+                    Lifecycle.Event.ON_PAUSE -> syncSensorGaze(false)
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            syncSensorGaze(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                sensorGazeListener.stop()
+                motion.clearEyeTracking()
+            }
+        }
+
+        val lastHandledNotifSeq = remember(motion) { longArrayOf(NotificationAlertHub.alertState.value.arrivalSequence) }
+        LaunchedEffect(settings.notificationAlertsEnabled, motion) {
+            if (!settings.notificationAlertsEnabled) {
+                motion.clearNotifications()
+                return@LaunchedEffect
+            }
+            NotificationAlertHub.alertState.collect { alertState ->
+                motion.onNotificationState(alertState.unreadCount)
+                if (alertState.arrivalSequence > lastHandledNotifSeq[0]) {
+                    lastHandledNotifSeq[0] = alertState.arrivalSequence
+                    motion.onNotificationArrived(alertState.lastArrivalUptimeMs)
+                }
+            }
+        }
     }
 
     LaunchedEffect(motion) {
@@ -621,6 +763,7 @@ fun GhostEyePreview(
             eyeStretchEnabled = settings.eyeStretchEnabled,
             shellEffect = settings.shellEffect,
             shellStyle = settings.shellStyle,
+            ghostGender = settings.ghostGender,
         )
         val center = PointF(size.width / 2f, size.height / 2f)
         val radius = size.minDimension * animatedRadiusFraction
@@ -649,17 +792,15 @@ fun GhostEyePreview(
                 native.drawRect(0f, 0f, size.width, size.height, paint)
                 paint.shader = null
             }
-            val activeEyeFlare = maxOf(
-                motion.eyeFlare,
-                motion.reviveGlow * 0.85f,
-                motion.surgeFlare * 0.92f,
-                motion.chargingSurgeFlare * 0.96f,
-                motion.cosmicFlare * 0.78f,
-                motion.floraFlare * 0.45f,
-                motion.solarFlare * 0.85f,
-                motion.flashlightLevel * 0.92f,
-            )
-            shell.draw(
+            val activeEyeFlare = motion.activeEyeFlare
+            val tiltDeg = motion.expressionTiltDeg
+            val hasTilt = kotlin.math.abs(tiltDeg) > 0.01f
+            if (hasTilt) {
+                native.save()
+                native.rotate(tiltDeg, center.x, center.y)
+            }
+            try {
+                shell.draw(
                 native, center, radius, paint,
                 motion.phase, motion.shellPhase,
                 motion.flare, motion.backgroundSpin,
@@ -709,6 +850,11 @@ fun GhostEyePreview(
                 thermalJitterX = motion.thermalJitterX,
                 thermalJitterY = motion.thermalJitterY,
                 flashlightLevel = motion.flashlightLevel,
+                notificationBeaconLevel = motion.notificationBeaconLevel,
+                notificationAlertFlare = motion.notificationAlertFlare,
+                notificationPingProgress = motion.notificationPingProgress,
+                ghostGender = settings.ghostGender,
+                irisRotationDeg = motion.irisFiligreeRotationDeg - tiltDeg,
             )
             shell.drawForeground(
                 native, center, radius, paint,
@@ -737,6 +883,11 @@ fun GhostEyePreview(
                 scorchMarks = motion.scorchMarks,
                 solarParticles = motion.solarParticles,
             )
+            } finally {
+                if (hasTilt) {
+                    native.restore()
+                }
+            }
         }
     }
 }

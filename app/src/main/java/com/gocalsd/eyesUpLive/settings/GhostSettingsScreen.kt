@@ -1,5 +1,6 @@
 package com.gocalsd.eyesUpLive.settings
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -10,6 +11,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,8 +21,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +35,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +54,8 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -77,12 +85,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -99,9 +111,13 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import android.os.Build
 import com.gocalsd.eyesUpLive.GhostEyePreview
 import com.gocalsd.eyesUpLive.R
+import com.gocalsd.eyesUpLive.listeners.NotificationAlertStatus
+import com.gocalsd.eyesUpLive.listeners.SensorGazeCapabilities
 
 private val GhostDarkColorScheme = darkColorScheme(
     primary = Color(0xff59eaff),
@@ -171,6 +187,12 @@ fun GhostWallpaperSetup(
     onGrantInstallPermission: () -> Unit = {},
     onEnsureCurrentReleaseInfo: () -> Unit = {},
     initialShowUpdates: Boolean = false,
+    onOpenAppSettings: () -> Unit = {},
+    notificationAlertStatus: NotificationAlertStatus = NotificationAlertStatus.OFF,
+    unreadNotificationCount: Int = 0,
+    onToggleNotificationAlerts: (Boolean) -> Unit = {},
+    onOpenNotificationAccess: () -> Unit = {},
+    onTestNotificationAlert: () -> Unit = {},
 ) {
     var fullScreenPreview by rememberSaveable { mutableStateOf(false) }
     var showDisclaimerDialog by rememberSaveable { mutableStateOf(initialShowDisclaimer) }
@@ -254,6 +276,12 @@ fun GhostWallpaperSetup(
                             onSyncMaterialWallpaper = onSyncMaterialWallpaper,
                             isApplyingWallpaper = isApplyingWallpaper,
                             backgroundStatusMessage = backgroundStatusMessage,
+                            onOpenAppSettings = onOpenAppSettings,
+                            notificationAlertStatus = notificationAlertStatus,
+                            unreadNotificationCount = unreadNotificationCount,
+                            onToggleNotificationAlerts = onToggleNotificationAlerts,
+                            onOpenNotificationAccess = onOpenNotificationAccess,
+                            onTestNotificationAlert = onTestNotificationAlert,
                             initialSection = initialSection,
                             modifier = Modifier
                                 .weight(1f)
@@ -292,6 +320,12 @@ fun GhostWallpaperSetup(
                             onSyncMaterialWallpaper = onSyncMaterialWallpaper,
                             isApplyingWallpaper = isApplyingWallpaper,
                             backgroundStatusMessage = backgroundStatusMessage,
+                            onOpenAppSettings = onOpenAppSettings,
+                            notificationAlertStatus = notificationAlertStatus,
+                            unreadNotificationCount = unreadNotificationCount,
+                            onToggleNotificationAlerts = onToggleNotificationAlerts,
+                            onOpenNotificationAccess = onOpenNotificationAccess,
+                            onTestNotificationAlert = onTestNotificationAlert,
                             initialSection = initialSection,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -307,6 +341,7 @@ fun GhostWallpaperSetup(
         DisclaimerDialog(
             currentVersionName = otaState.currentVersionName,
             currentReleaseInfo = otaState.currentReleaseInfo,
+            outcome = otaState.outcome,
             isChecking = otaState.isChecking,
             hasUpdateAvailable = otaState.hasUpdateAvailable,
             onOpenUpdates = {
@@ -371,15 +406,20 @@ private fun PreviewCard(
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+                val gazeLead = if (settings.eyeTrackingEnabled) {
+                    "Tilt phone to meet gaze"
+                } else {
+                    "Drag to look"
+                }
                 Text(
                     text = when (settings.shellEffect) {
-                        ShellEffect.RUST -> "Drag to look • Shake device to shed rust"
-                        ShellEffect.FROST -> "Drag to look • Shake device to shatter ice"
-                        ShellEffect.ELECTRICAL_SURGE -> "Drag to look • Shake device to flare surge"
-                        ShellEffect.COSMIC -> "Drag to look • Shake device for stardust"
-                        ShellEffect.FLORA -> "Drag to look • Shake device to scatter petals"
-                        ShellEffect.SOLAR -> "Drag to look • Shake device to flare solar flames"
-                        ShellEffect.NONE -> "Drag to look • Move phone to flare"
+                        ShellEffect.RUST -> "$gazeLead • Shake device to shed rust"
+                        ShellEffect.FROST -> "$gazeLead • Shake device to shatter ice"
+                        ShellEffect.ELECTRICAL_SURGE -> "$gazeLead • Shake device to flare surge"
+                        ShellEffect.COSMIC -> "$gazeLead • Shake device for stardust"
+                        ShellEffect.FLORA -> "$gazeLead • Shake device to scatter petals"
+                        ShellEffect.SOLAR -> "$gazeLead • Shake device to flare solar flames"
+                        ShellEffect.NONE -> "$gazeLead • Move phone to flare"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -490,31 +530,75 @@ private fun InfoBadgeIcon(
 }
 
 /**
+ * Minimal vector share glyph (three connected nodes) used in the About dialog's share action.
+ */
+@Composable
+private fun ShareBadgeIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val dotRadius = minOf(w, h) * 0.145f
+        val strokeWidth = minOf(w, h) * 0.10f
+        val left = Offset(w * 0.22f, h * 0.50f)
+        val topRight = Offset(w * 0.76f, h * 0.22f)
+        val bottomRight = Offset(w * 0.76f, h * 0.78f)
+        drawLine(
+            color = color,
+            start = left,
+            end = topRight,
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = left,
+            end = bottomRight,
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(color = color, radius = dotRadius, center = left)
+        drawCircle(color = color, radius = dotRadius, center = topRight)
+        drawCircle(color = color, radius = dotRadius, center = bottomRight)
+    }
+}
+
+/**
  * About and legal disclaimer dialog showing the installed version name, live GitHub download count
- * for the matching release ([currentReleaseInfo]), legal attribution notice, and a shortcut to
+ * for the matching release ([currentReleaseInfo]), creator & Google Play developer links, a share
+ * action for the current release direct download, legal attribution notice, and a shortcut to
  * [UpdatesDialog].
  */
 @Composable
 private fun DisclaimerDialog(
     currentVersionName: String,
     currentReleaseInfo: CurrentReleaseInfo,
+    outcome: UpdateCheckOutcome?,
     isChecking: Boolean,
     hasUpdateAvailable: Boolean,
     onOpenUpdates: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val linkColor = MaterialTheme.colorScheme.primary
     val creatorPrefix = stringResource(R.string.disclaimer_creator_prefix)
     val creatorBrand = stringResource(R.string.disclaimer_creator_brand)
     val creatorUrl = stringResource(R.string.disclaimer_creator_url)
-    val creatorText = remember(creatorPrefix, creatorBrand, creatorUrl, linkColor) {
+    val playStorePrefix = stringResource(R.string.disclaimer_play_store_prefix)
+    val playStoreLabel = stringResource(R.string.disclaimer_play_store_label)
+    val playStoreUrl = stringResource(R.string.disclaimer_play_store_url)
+    val shareChooserTitle = stringResource(R.string.disclaimer_share_chooser_title)
+
+    fun buildExternalLinkText(prefix: String, label: String, url: String) =
         buildAnnotatedString {
-            append(creatorPrefix.trimEnd())
+            append(prefix.trimEnd())
             append(' ')
             withLink(
                 LinkAnnotation.Url(
-                    url = creatorUrl,
+                    url = url,
                     styles = TextLinkStyles(
                         style = SpanStyle(
                             color = linkColor,
@@ -524,16 +608,22 @@ private fun DisclaimerDialog(
                     ),
                     linkInteractionListener = {
                         try {
-                            uriHandler.openUri(creatorUrl)
+                            uriHandler.openUri(url)
                         } catch (_: Exception) {
-                            // Ignore if no browser activity can handle the URL.
+                            // Ignore if no browser or Play Store activity can handle the URL.
                         }
                     },
                 ),
             ) {
-                append(creatorBrand)
+                append(label)
             }
         }
+
+    val creatorText = remember(creatorPrefix, creatorBrand, creatorUrl, linkColor) {
+        buildExternalLinkText(creatorPrefix, creatorBrand, creatorUrl)
+    }
+    val playStoreText = remember(playStorePrefix, playStoreLabel, playStoreUrl, linkColor) {
+        buildExternalLinkText(playStorePrefix, playStoreLabel, playStoreUrl)
     }
 
     val downloadsText = when {
@@ -562,17 +652,27 @@ private fun DisclaimerDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = stringResource(R.string.disclaimer_app_description),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                Text(
-                    text = creatorText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = creatorText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = playStoreText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = "Installed version: v$currentVersionName",
@@ -584,6 +684,33 @@ private fun DisclaimerDialog(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                FilledTonalButton(
+                    onClick = {
+                        val payload = OtaUpdater.buildShareReleasePayload(
+                            currentVersionName = currentVersionName,
+                            currentReleaseInfo = currentReleaseInfo,
+                            outcome = outcome,
+                        )
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, payload.subject)
+                            putExtra(Intent.EXTRA_TEXT, payload.message)
+                        }
+                        try {
+                            context.startActivity(Intent.createChooser(shareIntent, shareChooserTitle))
+                        } catch (_: Exception) {
+                            // Ignore if no share target is available.
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ShareBadgeIcon(
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(text = stringResource(R.string.disclaimer_share_release))
                 }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -708,13 +835,7 @@ private fun UpdatesDialog(
                                     )
                                 }
                                 if (release.body.isNotBlank()) {
-                                    Text(
-                                        text = release.body,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 6,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    ReleaseChangelogBox(changelog = release.body)
                                 }
                                 if (otaState.isDownloading) {
                                     val progress = if (otaState.totalBytes > 0L) {
@@ -803,6 +924,12 @@ private fun UpdatesDialog(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                if (outcome.latestRelease.body.isNotBlank()) {
+                                    ReleaseChangelogBox(
+                                        changelog = outcome.latestRelease.body,
+                                        maxHeight = 140.dp,
+                                    )
+                                }
                             }
 
                             outcome is UpdateCheckOutcome.NoReleasesFound -> {
@@ -995,6 +1122,98 @@ private fun UpdatesDialog(
     )
 }
 
+/**
+ * Scrollable changelog container with a subtle Material 3 vertical scrollbar and bottom scroll
+ * fade so long GitHub release notes remain readable inside [UpdatesDialog] without truncation.
+ */
+@Composable
+private fun ReleaseChangelogBox(
+    changelog: String,
+    modifier: Modifier = Modifier,
+    maxHeight: Dp = 180.dp,
+) {
+    val scrollState = rememberScrollState()
+    val canScroll = scrollState.maxValue > 0
+    val thumbColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    val containerColor = MaterialTheme.colorScheme.surfaceContainer
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(
+                        start = 10.dp,
+                        top = 8.dp,
+                        bottom = 8.dp,
+                        end = if (canScroll) 16.dp else 10.dp,
+                    ),
+            ) {
+                Text(
+                    text = changelog,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            if (canScroll) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val trackWidth = 3.dp.toPx()
+                    val endPadding = 5.dp.toPx()
+                    val verticalPadding = 8.dp.toPx()
+                    val trackHeight = (size.height - verticalPadding * 2f).coerceAtLeast(1f)
+                    val totalContent = size.height + scrollState.maxValue.toFloat()
+                    val thumbHeight = (trackHeight * (size.height / totalContent))
+                        .coerceIn(20.dp.toPx(), trackHeight)
+                    val scrollFraction = (scrollState.value.toFloat() / scrollState.maxValue.toFloat())
+                        .coerceIn(0f, 1f)
+                    val thumbTop = verticalPadding + (trackHeight - thumbHeight) * scrollFraction
+                    val trackX = size.width - endPadding - trackWidth
+                    val radius = CornerRadius(trackWidth / 2f, trackWidth / 2f)
+
+                    drawRoundRect(
+                        color = trackColor,
+                        topLeft = Offset(trackX, verticalPadding),
+                        size = Size(trackWidth, trackHeight),
+                        cornerRadius = radius,
+                    )
+                    drawRoundRect(
+                        color = thumbColor,
+                        topLeft = Offset(trackX, thumbTop),
+                        size = Size(trackWidth, thumbHeight),
+                        cornerRadius = radius,
+                    )
+                }
+
+                if (scrollState.canScrollForward) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(20.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, containerColor),
+                                ),
+                            ),
+                    )
+                }
+            }
+        }
+    }
+}
+
 private enum class SettingsSection(val label: String) {
     EYE("Eye"),
     SHELL("Shell"),
@@ -1017,6 +1236,12 @@ private fun SettingsAndActionsColumn(
     onSyncMaterialWallpaper: () -> Unit,
     isApplyingWallpaper: Boolean,
     backgroundStatusMessage: String?,
+    onOpenAppSettings: () -> Unit,
+    notificationAlertStatus: NotificationAlertStatus,
+    unreadNotificationCount: Int,
+    onToggleNotificationAlerts: (Boolean) -> Unit,
+    onOpenNotificationAccess: () -> Unit,
+    onTestNotificationAlert: () -> Unit,
     modifier: Modifier = Modifier,
     initialSection: SettingsSection = SettingsSection.EYE,
 ) {
@@ -1065,6 +1290,55 @@ private fun SettingsAndActionsColumn(
                 ) {
                     when (activeSection) {
                         SettingsSection.EYE -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Ghost gender",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = settings.ghostGender.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+
+                                SingleChoiceSegmentedButtonRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    val genders = GhostGender.entries
+                                    genders.forEachIndexed { index, genderOption ->
+                                        SegmentedButton(
+                                            selected = settings.ghostGender == genderOption,
+                                            onClick = {
+                                                onUpdateSettings { it.copy(ghostGender = genderOption) }
+                                            },
+                                            shape = SegmentedButtonDefaults.itemShape(
+                                                index = index,
+                                                count = genders.size,
+                                            ),
+                                            colors = SegmentedButtonDefaults.colors(
+                                                activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                activeBorderColor = MaterialTheme.colorScheme.primary,
+                                                inactiveBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                                            ),
+                                            icon = {},
+                                        ) {
+                                            Text(
+                                                text = genderOption.label,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                             ColorSection(
                                 title = "Eye color",
                                 subtitle = "Core lens and gyro flare tint",
@@ -1143,6 +1417,104 @@ private fun SettingsAndActionsColumn(
                                     onCheckedChange = null
                                 )
                             }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            val sensorContext = LocalContext.current
+                            val sensorCapabilities = remember(sensorContext) {
+                                SensorGazeCapabilities.inspect(sensorContext)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .toggleable(
+                                        value = settings.eyeTrackingEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            onUpdateSettings { it.copy(eyeTrackingEnabled = enabled) }
+                                        },
+                                    )
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "Motion gaze",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "Keeps eye contact on tilt, peeks on proximity & adapts to light",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.eyeTrackingEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = settings.eyeTrackingEnabled,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut(),
+                            ) {
+                                SensorGazeStatusBanner(
+                                    capabilities = sensorCapabilities,
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .toggleable(
+                                        value = settings.notificationAlertsEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = onToggleNotificationAlerts,
+                                    )
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "Incoming transmissions",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "Glance up, flare & pulse beacon on new notifications",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.notificationAlertsEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
+                            val showNotifStatus = settings.notificationAlertsEnabled ||
+                                notificationAlertStatus == NotificationAlertStatus.NEEDS_NOTIFICATION_ACCESS
+                            AnimatedVisibility(
+                                visible = showNotifStatus,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut(),
+                            ) {
+                                NotificationAlertsStatusBanner(
+                                    status = notificationAlertStatus,
+                                    unreadCount = unreadNotificationCount,
+                                    onOpenNotificationAccess = onOpenNotificationAccess,
+                                    onOpenAppSettings = onOpenAppSettings,
+                                    onTestAlert = onTestNotificationAlert,
+                                )
+                            }
                         }
 
                         SettingsSection.SHELL -> {
@@ -1160,35 +1532,51 @@ private fun SettingsAndActionsColumn(
                                     )
                                 }
 
-                                SingleChoiceSegmentedButtonRow(
+                                @OptIn(ExperimentalLayoutApi::class)
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    val styles = GhostShellStyle.entries
-                                    styles.forEachIndexed { index, styleOption ->
-                                        SegmentedButton(
-                                            selected = settings.shellStyle == styleOption,
+                                    GhostShellStyle.entries.forEach { styleOption ->
+                                        val isSelected = settings.shellStyle == styleOption
+                                        FilterChip(
+                                            selected = isSelected,
                                             onClick = {
                                                 onUpdateSettings { it.copy(shellStyle = styleOption) }
                                             },
-                                            shape = SegmentedButtonDefaults.itemShape(
-                                                index = index,
-                                                count = styles.size,
+                                            label = {
+                                                Text(
+                                                    text = styleOption.label,
+                                                    maxLines = 1,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                ShellStyleGlyph(
+                                                    style = styleOption,
+                                                    tint = if (isSelected) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                iconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                             ),
-                                            colors = SegmentedButtonDefaults.colors(
-                                                activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                                inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                activeBorderColor = MaterialTheme.colorScheme.primary,
-                                                inactiveBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                                            border = FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = isSelected,
+                                                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                                selectedBorderColor = MaterialTheme.colorScheme.primary,
                                             ),
-                                            icon = {},
-                                        ) {
-                                            Text(
-                                                text = styleOption.label,
-                                                maxLines = 1,
-                                            )
-                                        }
+                                        )
                                     }
                                 }
                             }
@@ -1293,11 +1681,7 @@ private fun SettingsAndActionsColumn(
 
                             ColorSection(
                                 title = "Shell secondary",
-                                subtitle = if (settings.shellStyle == GhostShellStyle.SPHERE) {
-                                    "Orbital inlays and polar keystones"
-                                } else {
-                                    "Top and bottom shell tips"
-                                },
+                                subtitle = settings.shellStyle.secondaryAccentDescription,
                                 swatchGroupLabel = "Shell secondary",
                                 presets = GhostSettings.SHELL_PRESET_COLORS,
                                 allowBrightness = true,
@@ -1861,6 +2245,148 @@ private fun ColorSection(
 }
 
 @Composable
+private fun SensorGazeStatusBanner(
+    capabilities: SensorGazeCapabilities,
+) {
+    val dotColor = if (capabilities.hasAnySensor) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.error
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 5.dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                text = capabilities.summaryLabel(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NotificationAlertsStatusBanner(
+    status: NotificationAlertStatus,
+    unreadCount: Int,
+    onOpenNotificationAccess: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onTestAlert: () -> Unit,
+) {
+    val dotColor = when (status) {
+        NotificationAlertStatus.CONNECTED -> MaterialTheme.colorScheme.primary
+        NotificationAlertStatus.CONNECTING -> MaterialTheme.colorScheme.secondary
+        NotificationAlertStatus.NEEDS_NOTIFICATION_ACCESS -> Color(0xffffb347)
+        NotificationAlertStatus.OFF -> MaterialTheme.colorScheme.outline
+    }
+    val statusText = when (status) {
+        NotificationAlertStatus.CONNECTED -> {
+            val countLabel = when (unreadCount) {
+                0 -> "All clear"
+                1 -> "1 unread transmission"
+                else -> "$unreadCount unread transmissions"
+            }
+            "Notification listener active ($countLabel). Only alert status is observed — message text is never read."
+        }
+        NotificationAlertStatus.CONNECTING ->
+            "Connecting to system notification listener…"
+        NotificationAlertStatus.NEEDS_NOTIFICATION_ACCESS -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                "Grant Notification Access so Ghost can detect incoming alerts (no text is ever read). On Android 13+, if the switch is restricted, open App Info ▸ ⋮ ▸ Allow restricted settings first."
+            } else {
+                "Grant Notification Access so Ghost can detect incoming alerts (message text is never read)."
+            }
+        }
+        NotificationAlertStatus.OFF ->
+            "Incoming transmission alerts are off."
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 5.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                when (status) {
+                    NotificationAlertStatus.NEEDS_NOTIFICATION_ACCESS -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            TextButton(
+                                onClick = onOpenAppSettings,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("App Info")
+                            }
+                        }
+                        TextButton(
+                            onClick = onOpenNotificationAccess,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Grant Access")
+                        }
+                    }
+                    NotificationAlertStatus.CONNECTED,
+                    NotificationAlertStatus.CONNECTING,
+                    -> {
+                        TextButton(
+                            onClick = onTestAlert,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Test alert")
+                        }
+                    }
+                    NotificationAlertStatus.OFF -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ColorSwatchButton(
     name: String,
     color: Color,
@@ -1994,6 +2520,101 @@ private fun <T> EffectDropdownField(
                         contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShellStyleGlyph(
+    style: GhostShellStyle,
+    tint: Color,
+) {
+    Canvas(modifier = Modifier.size(16.dp)) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f
+        val r = size.minDimension * 0.42f
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        when (style) {
+            GhostShellStyle.CLASSIC -> {
+                val p = Path().apply {
+                    moveTo(cx, cy - r)
+                    lineTo(cx + r, cy)
+                    lineTo(cx, cy + r)
+                    lineTo(cx - r, cy)
+                    close()
+                }
+                drawPath(p, color = tint, style = stroke)
+                drawCircle(color = tint, radius = r * 0.28f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.SPHERE -> {
+                drawCircle(color = tint, radius = r * 0.92f, center = Offset(cx, cy), style = stroke)
+                drawCircle(color = tint, radius = r * 0.28f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.HEX_BASTION -> {
+                val p = Path().apply {
+                    for (i in 0 until 6) {
+                        val a = Math.toRadians((i * 60.0) - 90.0)
+                        val px = cx + (kotlin.math.cos(a) * r).toFloat()
+                        val py = cy + (kotlin.math.sin(a) * r).toFloat()
+                        if (i == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+                drawPath(p, color = tint, style = stroke)
+                drawCircle(color = tint, radius = r * 0.26f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.ASTROLABE -> {
+                drawCircle(color = tint, radius = r * 0.96f, center = Offset(cx, cy), style = stroke)
+                drawCircle(color = tint, radius = r * 0.62f, center = Offset(cx, cy), style = stroke)
+                drawLine(color = tint, start = Offset(cx, cy - r * 1.1f), end = Offset(cx, cy - r * 0.62f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(color = tint, start = Offset(cx, cy + r * 0.62f), end = Offset(cx, cy + r * 1.1f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawCircle(color = tint, radius = r * 0.22f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.VALKYRIE -> {
+                val p = Path().apply {
+                    moveTo(cx - r * 0.95f, cy - r * 0.45f)
+                    lineTo(cx, cy + r * 0.95f)
+                    lineTo(cx + r * 0.95f, cy - r * 0.45f)
+                    moveTo(cx - r * 0.55f, cy - r * 0.95f)
+                    lineTo(cx, cy - r * 0.45f)
+                    lineTo(cx + r * 0.55f, cy - r * 0.95f)
+                }
+                drawPath(p, color = tint, style = stroke)
+                drawCircle(color = tint, radius = r * 0.24f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.PRISM_MONOLITH -> {
+                val top = Path().apply {
+                    moveTo(cx, cy - r * 1.05f)
+                    lineTo(cx + r * 0.38f, cy - r * 0.42f)
+                    lineTo(cx - r * 0.38f, cy - r * 0.42f)
+                    close()
+                }
+                val bot = Path().apply {
+                    moveTo(cx, cy + r * 1.05f)
+                    lineTo(cx + r * 0.38f, cy + r * 0.42f)
+                    lineTo(cx - r * 0.38f, cy + r * 0.42f)
+                    close()
+                }
+                drawPath(top, color = tint, style = stroke)
+                drawPath(bot, color = tint, style = stroke)
+                drawLine(color = tint, start = Offset(cx - r * 0.96f, cy), end = Offset(cx - r * 0.56f, cy), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawLine(color = tint, start = Offset(cx + r * 0.56f, cy), end = Offset(cx + r * 0.96f, cy), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                drawCircle(color = tint, radius = r * 0.22f, center = Offset(cx, cy))
+            }
+            GhostShellStyle.LUCENT_COWL -> {
+                val cowl = Path().apply {
+                    // Swept V-cowl peaks wrapping around the eye into a pointed gorget chin
+                    moveTo(cx - r * 0.34f, cy - r * 0.52f)
+                    lineTo(cx - r * 0.88f, cy - r * 0.95f)
+                    lineTo(cx - r * 0.94f, cy + r * 0.24f)
+                    lineTo(cx, cy + r * 1.02f)
+                    lineTo(cx + r * 0.94f, cy + r * 0.24f)
+                    lineTo(cx + r * 0.88f, cy - r * 0.95f)
+                    lineTo(cx + r * 0.34f, cy - r * 0.52f)
+                }
+                drawPath(cowl, color = tint, style = stroke)
+                drawCircle(color = tint, radius = r * 0.24f, center = Offset(cx, cy - r * 0.05f))
             }
         }
     }

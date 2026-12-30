@@ -504,6 +504,113 @@ class CosmicShellEffect {
         paint.style = Paint.Style.FILL
     }
 
+    /**
+     * Generic deep-cosmos segment fill for any shell plate, ring arc, wing, or crystal shard.
+     */
+    fun drawSegment(
+        canvas: Canvas,
+        paint: Paint,
+        segmentPath: Path,
+        shimmer: Float,
+        primaryColor: Int,
+        cosmicLevel: Float,
+        cosmicFlare: Float,
+        seed: Int,
+        focalX: Float? = null,
+        focalY: Float? = null,
+        innerRimPath: Path? = null,
+        starCount: Int = 52,
+    ) {
+        if (cosmicLevel <= 0.01f) return
+        val bounds = RectF()
+        segmentPath.computeBounds(bounds, true)
+        if (bounds.isEmpty) return
+
+        val deepNavy = cosmicSpaceColor(primaryColor, 0xff041226.toInt(), 0.12f)
+        val cobalt = cosmicSpaceColor(primaryColor, 0xff0b376b.toInt(), 0.22f)
+        val cerulean = cosmicSpaceColor(primaryColor, 0xff1e78b8.toInt(), 0.24f)
+        val fx = focalX ?: bounds.centerX()
+        val fy = focalY ?: bounds.centerY()
+        val span = maxOf(bounds.width(), bounds.height()).coerceAtLeast(0.8f)
+        val drift = sin(shimmer * 2.0 * PI + seed * 0.37).toFloat() * 0.06f
+
+        canvas.withClip(segmentPath) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.WHITE
+            paint.shader = RadialGradient(
+                fx,
+                fy,
+                span * 1.18f,
+                intArrayOf(
+                    applyCosmicAlpha(ShellEffectUtils.blendColor(cerulean, 0xff70d4ff.toInt(), 0.26f + 0.35f * cosmicFlare), cosmicLevel),
+                    applyCosmicAlpha(cobalt, cosmicLevel),
+                    applyCosmicAlpha(deepNavy, cosmicLevel),
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            drawPath(segmentPath, paint)
+            paint.shader = null
+
+            drawNebulaCloud(
+                this,
+                paint,
+                cx = bounds.centerX() + drift,
+                cy = bounds.centerY() - drift * 0.7f,
+                rx = bounds.width() * 0.48f + 0.16f * cosmicFlare,
+                ry = bounds.height() * 0.42f + 0.12f * cosmicFlare,
+                coreColor = 0xfff0fbff.toInt(),
+                midColor = ShellEffectUtils.blendColor(cerulean, 0xff62d2ff.toInt(), 0.45f),
+                strength = cosmicLevel * (0.76f + 0.24f * cosmicFlare),
+            )
+            drawCosmicFilaments(
+                this,
+                paint,
+                seedBase = seed,
+                xMin = bounds.left,
+                xMax = bounds.right,
+                yMin = bounds.top,
+                yMax = bounds.bottom,
+                count = 5,
+                cosmicLevel = cosmicLevel,
+                cosmicFlare = cosmicFlare,
+            )
+            drawCosmicStarfield(
+                this,
+                paint,
+                seedBase = seed + 47,
+                xMin = bounds.left,
+                xMax = bounds.right,
+                yMin = bounds.top,
+                yMax = bounds.bottom,
+                starCount = starCount,
+                glintCount = 3,
+                shimmer = shimmer,
+                cosmicLevel = cosmicLevel,
+                cosmicFlare = cosmicFlare,
+            )
+
+            if (innerRimPath != null) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeWidth = 0.11f + 0.045f * cosmicFlare
+                paint.color = Color.argb(((115f + 95f * cosmicFlare) * cosmicLevel).toInt().coerceIn(0, 255), 0x73, 0xd7, 0xff)
+                drawPath(innerRimPath, paint)
+                paint.strokeWidth = 0.036f + 0.02f * cosmicFlare
+                paint.color = Color.argb(((195f + 55f * cosmicFlare) * cosmicLevel).toInt().coerceIn(0, 255), 0xec, 0xfb, 0xff)
+                drawPath(innerRimPath, paint)
+                paint.strokeCap = Paint.Cap.BUTT
+                paint.style = Paint.Style.FILL
+            }
+        }
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.018f
+        paint.color = Color.argb((190f * cosmicLevel).toInt().coerceIn(0, 255), 0x7d, 0xcf, 0xf6)
+        canvas.drawPath(segmentPath, paint)
+        paint.style = Paint.Style.FILL
+    }
+
     fun drawTrimWeather(
         canvas: Canvas,
         paint: Paint,

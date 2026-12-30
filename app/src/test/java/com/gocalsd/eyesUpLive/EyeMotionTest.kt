@@ -4,16 +4,30 @@ import android.os.BatteryManager
 import com.gocalsd.eyesUpLive.listeners.BatteryState
 import com.gocalsd.eyesUpLive.listeners.DeviceThermalState
 import com.gocalsd.eyesUpLive.listeners.FlashlightState
+import com.gocalsd.eyesUpLive.listeners.SensorGazeSample
 import com.gocalsd.eyesUpLive.retina.EyeMotion
 import com.gocalsd.eyesUpLive.retina.FloraParticleKind
 import com.gocalsd.eyesUpLive.retina.FrostParticleKind
+import com.gocalsd.eyesUpLive.retina.GhostEye
 import com.gocalsd.eyesUpLive.retina.SolarParticleKind
+import com.gocalsd.eyesUpLive.settings.GhostGender
 import com.gocalsd.eyesUpLive.settings.GhostShellStyle
 import com.gocalsd.eyesUpLive.settings.ShellEffect
+import com.gocalsd.eyesUpLive.shell.AstrolabeGhostShell
+import com.gocalsd.eyesUpLive.shell.ClassicGhostShell
+import com.gocalsd.eyesUpLive.shell.HexBastionGhostShell
+import com.gocalsd.eyesUpLive.shell.LucentCowlGhostShell
+import com.gocalsd.eyesUpLive.shell.PrismMonolithGhostShell
+import com.gocalsd.eyesUpLive.shell.SphereGhostShell
+import com.gocalsd.eyesUpLive.shell.ValkyrieGhostShell
+import com.gocalsd.eyesUpLive.shell.createGhostShell
+import com.gocalsd.eyesUpLive.shell.profile.emitterProfileFor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
 
@@ -370,7 +384,7 @@ class EyeMotionTest {
         assertEquals(0f, motion.surgeFlare, 0.0001f)
 
         var maxShakeArcs = 0
-        for (step in 0..8) {
+        for (step in 0..14) {
             val time = 2_050L + step * 33L
             motion.onShake(0.92f, time)
             motion.advance(time, shellEffect = ShellEffect.ELECTRICAL_SURGE)
@@ -381,12 +395,12 @@ class EyeMotionTest {
 
         // Advance without shaking; surgeFlare should decay back toward 0 while surgeLevel remains active
         for (step in 1..80) {
-            motion.advance(2_350L + step * 50L, shellEffect = ShellEffect.ELECTRICAL_SURGE)
+            motion.advance(2_550L + step * 50L, shellEffect = ShellEffect.ELECTRICAL_SURGE)
         }
         assertTrue("Expected surgeFlare to decay after shake, was ${motion.surgeFlare}", motion.surgeFlare < 0.05f)
         assertTrue("Expected surgeLevel to remain active, was ${motion.surgeLevel}", motion.surgeLevel > 0.95f)
 
-        motion.advance(6_400L, shellEffect = ShellEffect.NONE)
+        motion.advance(6_600L, shellEffect = ShellEffect.NONE)
         assertEquals(0f, motion.surgeLevel, 0.0001f)
         assertEquals(0f, motion.surgeFlare, 0.0001f)
     }
@@ -621,7 +635,7 @@ class EyeMotionTest {
             criticalMinFlicker = minOf(criticalMinFlicker, criticalMotion.eyeFlicker)
             criticalMaxGlitch = maxOf(criticalMaxGlitch, criticalMotion.glitchIntensity)
             if (criticalMotion.glitchIntensity > 0.15f) criticalGlitchFrames++
-            if (kotlin.math.abs(criticalMotion.glitchOffsetX) > 0.02f) sawGlitchOffset = true
+            if (abs(criticalMotion.glitchOffsetX) > 0.02f) sawGlitchOffset = true
         }
 
         assertTrue("Expected mild low battery to begin flickering ($mildMinFlicker < 0.85)", mildMinFlicker < 0.85f)
@@ -983,5 +997,615 @@ class EyeMotionTest {
         }
         assertTrue("Expected flashlightLevel to decay to rest (${motion.flashlightLevel})", motion.flashlightLevel < 0.01f)
         assertTrue("Expected shell flare to decay to rest (${motion.flare})", motion.flare < 0.01f)
+    }
+
+    @Test
+    fun allShellStyles_createDistinctImplementationsAndEmitterProfiles() {
+        val expectedClasses = mapOf(
+            GhostShellStyle.CLASSIC to ClassicGhostShell::class.java,
+            GhostShellStyle.SPHERE to SphereGhostShell::class.java,
+            GhostShellStyle.HEX_BASTION to HexBastionGhostShell::class.java,
+            GhostShellStyle.ASTROLABE to AstrolabeGhostShell::class.java,
+            GhostShellStyle.VALKYRIE to ValkyrieGhostShell::class.java,
+            GhostShellStyle.PRISM_MONOLITH to PrismMonolithGhostShell::class.java,
+            GhostShellStyle.LUCENT_COWL to LucentCowlGhostShell::class.java,
+        )
+        assertEquals(GhostShellStyle.entries.size, expectedClasses.size)
+        for (style in GhostShellStyle.entries) {
+            val shell = createGhostShell(style)
+            assertEquals(expectedClasses[style], shell.javaClass)
+
+            val profile = emitterProfileFor(style)
+            val nodes = profile.chargingCageNodes(shimmer = 0.4f, flare = 0.5f, chargingSurgeFlare = 0.8f)
+            assertTrue("Expected >= 4 charging cage nodes for $style", nodes.size >= 4)
+
+            val rng = Random(42)
+            val arc = profile.createShellEdgeArc(1f, -1f, burst = 0.7f, random = rng)
+            assertTrue("Expected finite shell edge arc for $style", arc.x1.isFinite() && arc.y2.isFinite())
+            val spike = profile.createOutwardSpikeArc(-1f, 1f, burst = 0.8f, random = rng)
+            assertTrue("Expected finite outward spike arc for $style", spike.x2.isFinite() && spike.y2.isFinite())
+        }
+    }
+
+    @Test
+    fun allShellStyles_emitFiniteSolarAndSurgeParticlesAndClearScorchesOnSwap() {
+        val motion = EyeMotion(Random(123))
+        var now = 0L
+        for (style in GhostShellStyle.entries) {
+            now += 50L
+            motion.advance(now, shellEffect = ShellEffect.SOLAR, shellStyle = style)
+            assertTrue("Expected scorch marks to clear on transition to $style", motion.scorchMarks.isEmpty())
+
+            repeat(50) {
+                now += 50L
+                motion.onShake(0.65f, now)
+                motion.advance(now, shellEffect = ShellEffect.SOLAR, shellStyle = style)
+            }
+            assertTrue("Expected solar particles for $style", motion.solarParticles.isNotEmpty())
+            assertTrue(
+                "Expected finite scorch coordinates for $style",
+                motion.scorchMarks.all { it.x.isFinite() && it.y.isFinite() && hypot(it.x, it.y) <= 4.5f },
+            )
+
+            repeat(25) {
+                now += 33L
+                motion.onGyroscope(3.2f, now)
+                motion.onBatteryChanged(BatteryState(level = 0.75f, isCharging = true))
+                motion.advance(now, shellEffect = ShellEffect.ELECTRICAL_SURGE, shellStyle = style)
+            }
+            assertTrue("Expected surge arcs for $style", motion.surgeArcs.isNotEmpty())
+            assertTrue(
+                "Expected finite surge arc coordinates for $style",
+                motion.surgeArcs.all { it.x1.isFinite() && it.y1.isFinite() && it.x2.isFinite() && it.y2.isFinite() },
+            )
+        }
+    }
+
+    @Test
+    fun eyeTrackingMovesGazeInsideLensAndRelaxesAfterHoldWindow() {
+        val motion = EyeMotion(Random(31))
+        motion.advance(1_000L)
+        for (step in 1..40) {
+            val now = 1_000L + step * 16L
+            motion.onEyeTracking(normX = 1f, normY = -1f, now = now)
+            motion.advance(now)
+        }
+        assertTrue("Expected +gazeX when eyes look right (${motion.gazeX})", motion.gazeX > 0.14f)
+        assertTrue("Expected -gazeY when eyes look up (${motion.gazeY})", motion.gazeY < -0.14f)
+        assertTrue(
+            "Expected eye-tracked gaze to stay inside MAX_GAZE radius",
+            hypot(motion.gazeX, motion.gazeY) <= 0.2401f,
+        )
+
+        // Advance past EYE_TRACK_HOLD_MILLIS (750ms) + relaxation time with no new eye samples.
+        var now = 1_000L + 40 * 16L
+        repeat(80) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertTrue("Expected gazeX to relax back toward center (${motion.gazeX})", motion.gazeX < 0.01f)
+        assertTrue("Expected gazeY to relax back toward center (${motion.gazeY})", motion.gazeY > -0.01f)
+    }
+
+    @Test
+    fun touchOverridesEyeTrackingAndHandsBackCleanlyAfterTouchHold() {
+        val motion = EyeMotion(Random(37))
+        motion.advance(0L)
+        // Start looking left via eye tracking.
+        for (i in 1..30) {
+            val t = i * 16L
+            motion.onEyeTracking(normX = -1f, normY = 0f, now = t)
+            motion.advance(t)
+        }
+        assertTrue("Expected eye tracking left (${motion.gazeX})", motion.gazeX < -0.18f)
+
+        // User touches right side of screen -> touch must win even while eye samples continue.
+        var t = 30 * 16L
+        motion.lookAt(100f, 50f, 100f, 100f, t, isTouching = true)
+        repeat(40) {
+            t += 16L
+            motion.onEyeTracking(normX = -1f, normY = 0f, now = t)
+            motion.advance(t)
+        }
+        assertTrue("Expected active touch to override eye tracking (${motion.gazeX})", motion.gazeX > 0.18f)
+
+        // Release touch and advance past 4s touch hold while feeding eye samples -> resumes eye tracking.
+        motion.release(t)
+        repeat(160) {
+            t += 33L
+            motion.onEyeTracking(normX = -1f, normY = 0f, now = t)
+            motion.advance(t)
+        }
+        assertTrue("Expected eye tracking to resume after touch hold (${motion.gazeX})", motion.gazeX < -0.18f)
+    }
+
+    @Test
+    fun eyeTrackingStrongBlinkMirrorsBlinkAndClearStopsTracking() {
+        val motion = EyeMotion(Random(41))
+        motion.advance(1_000L)
+        motion.onEyeTracking(normX = 0.8f, normY = 0.2f, now = 1_016L, blinkStrength = 0.85f)
+        motion.advance(1_016L)
+        motion.advance(1_116L)
+        assertTrue("Expected strong user blink to trigger Ghost blink (${motion.blink})", motion.blink >= 0.9f)
+
+        motion.clearEyeTracking()
+        var now = 1_116L
+        repeat(60) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertTrue("Expected clearEyeTracking to return gaze to center (${motion.gazeX})", motion.gazeX < 0.01f)
+    }
+
+    @Test
+    fun notificationArrivalGlancesUpwardFlaresAndEmitsPingWave() {
+        val motion = EyeMotion(Random(53))
+        motion.advance(1_000L)
+        motion.onNotificationState(unreadCount = 2)
+        motion.onNotificationArrived(now = 1_016L)
+
+        var minGazeY = 0f
+        var peakAlertFlare = 0f
+        var peakShellFlare = 0f
+        var maxPingProgress = 0f
+        var now = 1_016L
+
+        repeat(45) {
+            motion.advance(now)
+            minGazeY = minOf(minGazeY, motion.gazeY)
+            peakAlertFlare = maxOf(peakAlertFlare, motion.notificationAlertFlare)
+            peakShellFlare = maxOf(peakShellFlare, motion.flare)
+            maxPingProgress = maxOf(maxPingProgress, motion.notificationPingProgress)
+            now += 33L
+        }
+
+        assertTrue("Expected upward status-bar glance (minGazeY=$minGazeY)", minGazeY < -0.15f)
+        assertTrue("Expected notification alert flare > 0.6 ($peakAlertFlare)", peakAlertFlare > 0.6f)
+        assertTrue("Expected shell flare reaction > 0.4 ($peakShellFlare)", peakShellFlare > 0.4f)
+        assertTrue("Expected ping wave to travel outward ($maxPingProgress)", maxPingProgress > 0.75f)
+        assertTrue("Expected unread beacon to stay illuminated (${motion.notificationBeaconLevel})", motion.notificationBeaconLevel > 0.9f)
+
+        // Advance well past glance window + ping duration + flare decay; gaze relaxes while unread beacon stays lit
+        repeat(100) {
+            motion.advance(now)
+            now += 33L
+        }
+        assertEquals("Expected ping wave to reset after completion", 0f, motion.notificationPingProgress, 0.0001f)
+        assertTrue("Expected alert flare to settle (${motion.notificationAlertFlare})", motion.notificationAlertFlare < 0.02f)
+        assertTrue("Expected upward glance to relax back to center (${motion.gazeY})", motion.gazeY > -0.02f)
+        assertEquals("Expected unread beacon to remain active", 1f, motion.notificationBeaconLevel, 0.01f)
+    }
+
+    @Test
+    fun touchAndEyeTrackingOverrideNotificationGlanceAndBeaconClearsWhenRead() {
+        val motion = EyeMotion(Random(59))
+        motion.advance(0L)
+        motion.onNotificationState(unreadCount = 1)
+        motion.onNotificationArrived(now = 16L)
+
+        // Active touch looking right/down must override the upward notification glance
+        var now = 16L
+        motion.lookAt(100f, 100f, 100f, 100f, now, isTouching = true)
+        repeat(35) {
+            motion.advance(now)
+            now += 16L
+        }
+        assertTrue("Expected touch to override upward glance (gazeY=${motion.gazeY})", motion.gazeY > 0.10f)
+        motion.release(now)
+
+        // Fresh motion: active eye tracking looking downward overrides notification glance too
+        val tracked = EyeMotion(Random(61))
+        tracked.advance(0L)
+        tracked.onNotificationArrived(now = 16L)
+        var t = 16L
+        repeat(35) {
+            tracked.onEyeTracking(normX = 0f, normY = 1f, now = t)
+            tracked.advance(t)
+            t += 16L
+        }
+        assertTrue("Expected eye tracking to override notification glance (gazeY=${tracked.gazeY})", tracked.gazeY > 0.12f)
+
+        // Clearing notifications fades the unread beacon back to 0 cleanly
+        motion.onNotificationState(unreadCount = 0)
+        repeat(50) {
+            motion.advance(now)
+            now += 33L
+        }
+        assertEquals("Expected unread beacon to extinguish when read", 0f, motion.notificationBeaconLevel, 0.005f)
+    }
+
+    @Test
+    fun deviceThermalStateRampsSolarOverdriveAboveAverageTemperature() {
+        val normal = DeviceThermalState.fromRaw(batteryTempTenthsC = 310)
+        assertEquals(1f, normal.solarSpawnMultiplier, 0.001f)
+        assertEquals(0f, normal.solarThermalFlareFloor, 0.001f)
+
+        val warm = DeviceThermalState.fromRaw(batteryTempTenthsC = 385)
+        assertTrue("Expected warm device to increase solar spawn multiplier (${warm.solarSpawnMultiplier})", warm.solarSpawnMultiplier > 1.3f)
+        assertTrue("Expected warm device to raise solar flare floor (${warm.solarThermalFlareFloor})", warm.solarThermalFlareFloor > 0.15f)
+
+        val hot = DeviceThermalState.fromRaw(batteryTempTenthsC = 430)
+        assertTrue("Expected hot device to push solar spawn multiplier > 2.0 (${hot.solarSpawnMultiplier})", hot.solarSpawnMultiplier > 2.0f)
+        assertTrue("Expected hot device to push solar flare floor > 0.55 (${hot.solarThermalFlareFloor})", hot.solarThermalFlareFloor > 0.55f)
+
+        val throttled = DeviceThermalState.fromRaw(
+            batteryTempTenthsC = 320,
+            thermalStatus = DeviceThermalState.THERMAL_STATUS_SEVERE,
+        )
+        assertTrue("Expected OS thermal throttling to trigger aggressive solar flare (${throttled.solarThermalFlareFloor})", throttled.solarThermalFlareFloor > 0.60f)
+    }
+
+    @Test
+    fun solarFlamesGrowMoreAggressiveWhenDeviceIsHotAndCalmDownWhenCooled() {
+        val normalMotion = EyeMotion(Random(71))
+        normalMotion.onThermalChanged(DeviceThermalState(temperatureC = 31.0f))
+
+        val hotMotion = EyeMotion(Random(71))
+        hotMotion.onThermalChanged(DeviceThermalState(temperatureC = 42.5f))
+
+        var now = 0L
+        var normalPeakParticles = 0
+        var hotPeakParticles = 0
+        var normalPeakScorches = 0
+        var hotPeakScorches = 0
+        repeat(90) {
+            now += 33L
+            normalMotion.advance(now, shellEffect = ShellEffect.SOLAR)
+            hotMotion.advance(now, shellEffect = ShellEffect.SOLAR)
+            normalPeakParticles = maxOf(normalPeakParticles, normalMotion.solarParticles.size)
+            hotPeakParticles = maxOf(hotPeakParticles, hotMotion.solarParticles.size)
+            normalPeakScorches = maxOf(normalPeakScorches, normalMotion.scorchMarks.size)
+            hotPeakScorches = maxOf(hotPeakScorches, hotMotion.scorchMarks.size)
+        }
+
+        assertEquals("Expected calm solarFlare at normal temp", 0f, normalMotion.solarFlare, 0.001f)
+        assertTrue("Expected sustained elevated solarFlare when hot (${hotMotion.solarFlare})", hotMotion.solarFlare > 0.50f)
+        assertTrue("Expected hotter device to flare shell open (${hotMotion.flare} > ${normalMotion.flare})", hotMotion.flare > normalMotion.flare + 0.25f)
+        assertTrue(
+            "Expected hotter device to emit significantly more solar particles ($hotPeakParticles vs $normalPeakParticles)",
+            hotPeakParticles > normalPeakParticles * 1.6f,
+        )
+        assertTrue(
+            "Expected hotter device to ignite more scorch marks ($hotPeakScorches >= $normalPeakScorches)",
+            hotPeakScorches >= normalPeakScorches,
+        )
+
+        // Shaking while hot spikes even higher, then settles back to the hot thermal floor (not 0)
+        repeat(8) {
+            now += 33L
+            hotMotion.onShake(0.95f, now)
+            hotMotion.advance(now, shellEffect = ShellEffect.SOLAR)
+        }
+        assertTrue("Expected shake while hot to spike solarFlare (${hotMotion.solarFlare})", hotMotion.solarFlare > 0.85f)
+
+        repeat(100) {
+            now += 33L
+            hotMotion.advance(now, shellEffect = ShellEffect.SOLAR)
+        }
+        assertTrue("Expected solarFlare to settle at elevated thermal floor (${hotMotion.solarFlare})", hotMotion.solarFlare > 0.50f)
+
+        // Cooling back down relaxes solarFlare smoothly back to 0
+        hotMotion.onThermalChanged(DeviceThermalState(temperatureC = 30.0f))
+        repeat(160) {
+            now += 33L
+            hotMotion.advance(now, shellEffect = ShellEffect.SOLAR)
+        }
+        assertTrue("Expected solarFlare to calm down after device cools (${hotMotion.solarFlare})", hotMotion.solarFlare < 0.02f)
+    }
+
+    @Test
+    fun genderPersonalityDifferentiatesGazeSpeedTiltAndDoubleBlinks() {
+        val neutralMotion = EyeMotion(Random(17))
+        val maleMotion = EyeMotion(Random(17))
+        val femaleMotion = EyeMotion(Random(17))
+
+        var now = 0L
+        neutralMotion.advance(now, ghostGender = GhostGender.NEUTRAL)
+        maleMotion.advance(now, ghostGender = GhostGender.MALE)
+        femaleMotion.advance(now, ghostGender = GhostGender.FEMALE)
+
+        // Tap right edge: Male should lock on snappier than Neutral, and Neutral snappier than Female
+        neutralMotion.lookAt(100f, 50f, 100f, 100f, now, isTouching = true)
+        maleMotion.lookAt(100f, 50f, 100f, 100f, now, isTouching = true)
+        femaleMotion.lookAt(100f, 50f, 100f, 100f, now, isTouching = true)
+
+        repeat(4) { // ~132ms
+            now += 33L
+            neutralMotion.advance(now, ghostGender = GhostGender.NEUTRAL)
+            maleMotion.advance(now, ghostGender = GhostGender.MALE)
+            femaleMotion.advance(now, ghostGender = GhostGender.FEMALE)
+        }
+
+        assertTrue(
+            "Expected Male gaze (${maleMotion.gazeX}) to snap faster than Neutral (${neutralMotion.gazeX})",
+            maleMotion.gazeX > neutralMotion.gazeX,
+        )
+        assertTrue(
+            "Expected Neutral gaze (${neutralMotion.gazeX}) to move faster than smoother Female (${femaleMotion.gazeX})",
+            neutralMotion.gazeX > femaleMotion.gazeX,
+        )
+
+        // Sustained sideways gaze produces curious head-tilt on Female, but level 0° on Neutral & Male
+        repeat(24) {
+            now += 33L
+            neutralMotion.advance(now, ghostGender = GhostGender.NEUTRAL)
+            maleMotion.advance(now, ghostGender = GhostGender.MALE)
+            femaleMotion.advance(now, ghostGender = GhostGender.FEMALE)
+        }
+        assertEquals(0f, neutralMotion.expressionTiltDeg, 0.001f)
+        assertEquals(0f, maleMotion.expressionTiltDeg, 0.001f)
+        assertTrue(
+            "Expected Female curious head-tilt when looking sideways (${femaleMotion.expressionTiltDeg})",
+            femaleMotion.expressionTiltDeg > 2.5f,
+        )
+
+        // Switching Female back to Neutral relaxes tilt smoothly back to 0°
+        repeat(40) {
+            now += 33L
+            femaleMotion.advance(now, ghostGender = GhostGender.NEUTRAL)
+        }
+        assertEquals(0f, femaleMotion.expressionTiltDeg, 0.05f)
+
+        // Verify Female exhibits double-blinks over an extended idle window
+        val blinkMotion = EyeMotion(Random(42))
+        var t = 0L
+        blinkMotion.advance(t, ghostGender = GhostGender.FEMALE)
+        var inBlink = false
+        var lastBlinkEndMs = Long.MIN_VALUE
+        var sawDoubleBlink = false
+        repeat(1800) { // ~45 seconds at 25ms steps
+            t += 25L
+            blinkMotion.advance(t, ghostGender = GhostGender.FEMALE)
+            val blinkingNow = blinkMotion.blink > 0.05f
+            if (blinkingNow && !inBlink) {
+                if (lastBlinkEndMs != Long.MIN_VALUE && (t - lastBlinkEndMs) <= 450L) {
+                    sawDoubleBlink = true
+                }
+            } else if (!blinkingNow && inBlink) {
+                lastBlinkEndMs = t
+            }
+            inBlink = blinkingNow
+        }
+        assertTrue("Expected Female motion personality to perform occasional double-blinks", sawDoubleBlink)
+    }
+
+    @Test
+    fun sensorGazeDrivesParallaxPupilDilationAttentionFlareAndBlink() {
+        val motion = EyeMotion(Random(11))
+        var now = 0L
+        motion.advance(now)
+
+        // Feed a tilted + dim-room + proximity-peek sample
+        motion.onSensorGaze(
+            SensorGazeSample(
+                x = -0.8f,
+                y = -0.6f,
+                focusBias = 0.11f,
+                attentionPulse = 0.85f,
+                triggerBlink = true,
+                timestampMs = now,
+            ),
+        )
+
+        var sawBlink = false
+        var peakFocus = 1f
+        var peakFlare = 0f
+        repeat(18) { // ~594ms
+            now += 33L
+            motion.advance(now)
+            if (motion.blink > 0.3f) sawBlink = true
+            peakFocus = maxOf(peakFocus, motion.eyeFocusScale)
+            peakFlare = maxOf(peakFlare, motion.eyeFlare)
+        }
+
+        assertTrue("Expected sensor gaze X to track left (< -0.10), was ${motion.gazeX}", motion.gazeX < -0.10f)
+        assertTrue("Expected sensor gaze Y to track up (< -0.08), was ${motion.gazeY}", motion.gazeY < -0.08f)
+        assertTrue("Expected pupil focus scale to dilate (> 1.05), was $peakFocus", peakFocus > 1.05f)
+        assertTrue("Expected attention pulse to flare eye (> 0.20), was $peakFlare", peakFlare > 0.20f)
+        assertTrue("Expected proximity triggerBlink to initiate a blink", sawBlink)
+
+        // Clearing sensor gaze relaxes focus & gaze cleanly back to neutral
+        motion.clearEyeTracking()
+        repeat(45) {
+            now += 33L
+            motion.advance(now)
+        }
+        assertEquals(0f, motion.gazeX, 0.02f)
+        assertEquals(0f, motion.gazeY, 0.02f)
+        assertEquals(1f, motion.eyeFocusScale, 0.02f)
+    }
+
+    @Test
+    fun femaleIrisFiligreeAndThermalAnimationsWrapSeamlessly() {
+        val twoPi = 2.0 * PI
+        fun normalizedTickAngles(phase: Float, parity: Int): List<Double> {
+            val rot = GhostEye.femaleIrisFiligreeRotationRad(phase)
+            return (0 until 12)
+                .filter { it % 2 == parity }
+                .map { i -> (((rot + i * (PI / 6.0)) % twoPi) + twoPi) % twoPi }
+                .sorted()
+        }
+
+        // At phase -> 1.0, both long ticks (parity 0) and short ticks (parity 1) must align
+        // seamlessly with phase = 0.0 on the unit circle so the rotating filigree never snaps back.
+        for (parity in 0..1) {
+            val startAngles = normalizedTickAngles(0f, parity)
+            val endAngles = normalizedTickAngles(0.99999f, parity)
+            assertEquals(startAngles.size, endAngles.size)
+            for (startAngle in startAngles) {
+                val nearestDiff = endAngles.minOf { endAngle ->
+                    val rawDiff = abs(startAngle - endAngle)
+                    minOf(rawDiff, twoPi - rawDiff)
+                }
+                assertTrue(
+                    "Expected seamless filigree wrap for parity=$parity angle=$startAngle, diff=$nearestDiff rad",
+                    nearestDiff < 0.001,
+                )
+            }
+        }
+
+        // 6-segment thermal collar repeats every 60° so phase 0 -> 1 wraps cleanly
+        val startCollar = (0 until 6).map { (GhostEye.thermalCollarRotationDeg(0f) + it * 60f) % 360f }
+        val endCollar = (0 until 6).map { (GhostEye.thermalCollarRotationDeg(0.99999f) + it * 60f) % 360f }
+        for (startDeg in startCollar) {
+            val nearestDiff = endCollar.minOf { endDeg ->
+                val rawDiff = abs(startDeg - endDeg)
+                minOf(rawDiff, 360f - rawDiff)
+            }
+            assertTrue("Expected seamless thermal collar wrap, diff=$nearestDiff deg", nearestDiff < 0.05f)
+        }
+
+        // Blended harmonic pulses remain continuous at phase wrap for all blend ratios
+        for (blend in floatArrayOf(0f, 0.35f, 0.73f, 1f)) {
+            val p0 = GhostEye.harmonicPulse(0f, slowCycles = 3, fastCycles = 8, blend = blend, offsetRad = 1.3)
+            val p1 = GhostEye.harmonicPulse(0.99999f, slowCycles = 3, fastCycles = 8, blend = blend, offsetRad = 1.3)
+            assertEquals("Expected seamless harmonicPulse wrap at blend=$blend", p0, p1, 0.005f)
+        }
+    }
+
+    @Test
+    fun femaleEyeAnimationsRemainContinuousAcrossShellFlaresAndPhaseWraps() {
+        val motion = EyeMotion(Random(23))
+        var now = 0L
+        motion.advance(
+            now,
+            eyeFocusEnabled = true,
+            eyeStretchEnabled = true,
+            ghostGender = GhostGender.FEMALE,
+        )
+
+        var prevPhase = motion.phase
+        var prevFocus = motion.eyeFocusScale
+        var prevEyeFlare = motion.eyeFlare
+        var prevActiveEyeFlare = motion.activeEyeFlare
+        var prevIrisRot = motion.irisFiligreeRotationDeg
+        var prevStretch = motion.retinaStretch
+        var prevTilt = motion.expressionTiltDeg
+        var prevFlare = motion.flare
+        var phaseWraps = 0
+        var sawShellFlare = false
+        var peakIrisStep = 0f
+        var settledIrisStep = 0f
+
+        // Run ~12 seconds at 60 FPS (720 frames) across multiple phase wraps and shell flares
+        for (frame in 1..720) {
+            now += 16L
+            if (frame in 60..75 || frame in 240..255 || frame in 460..480) {
+                motion.onGyroscope(3.8f, now)
+            }
+            if (frame == 180) {
+                motion.onUnlock(now)
+            }
+            if (frame == 320 || frame == 520) {
+                motion.onSensorGaze(
+                    SensorGazeSample(
+                        x = if (frame == 320) 0.7f else -0.6f,
+                        y = -0.3f,
+                        focusBias = 0.08f,
+                        attentionPulse = 0.85f,
+                        triggerBlink = false,
+                        timestampMs = now,
+                    ),
+                )
+            }
+
+            motion.advance(
+                now,
+                eyeFocusEnabled = true,
+                eyeStretchEnabled = true,
+                ghostGender = GhostGender.FEMALE,
+            )
+
+            // Phase should advance smoothly forward (wrapping 1 -> 0 cleanly) and never reset backward
+            val phaseStep = ((motion.phase - prevPhase) + 1f) % 1f
+            assertTrue(
+                "Expected monotonic phase advance at frame=$frame, step=$phaseStep",
+                phaseStep in 0.0005f..0.02f,
+            )
+            if (motion.phase < prevPhase) phaseWraps++
+            if (motion.flare > 0.6f) sawShellFlare = true
+
+            // Female iris rotation must strictly advance forward with zero reversals or jumps
+            val irisStep = ((motion.irisFiligreeRotationDeg - prevIrisRot) + 360f) % 360f
+            assertTrue(
+                "Expected monotonic forward iris rotation at frame=$frame, step=$irisStep deg",
+                irisStep in 0.15f..1.2f,
+            )
+            peakIrisStep = maxOf(peakIrisStep, irisStep)
+            if (frame == 720) settledIrisStep = irisStep
+
+            // No abrupt single-frame snaps on focus, eye flare, stretch, tilt, or shell flare
+            assertTrue(
+                "Unexpected focus jump at frame=$frame: $prevFocus -> ${motion.eyeFocusScale}",
+                abs(motion.eyeFocusScale - prevFocus) < 0.05f,
+            )
+            assertTrue(
+                "Unexpected eyeFlare jump at frame=$frame: $prevEyeFlare -> ${motion.eyeFlare}",
+                abs(motion.eyeFlare - prevEyeFlare) < 0.14f,
+            )
+            assertTrue(
+                "Unexpected activeEyeFlare jump at frame=$frame: $prevActiveEyeFlare -> ${motion.activeEyeFlare}",
+                abs(motion.activeEyeFlare - prevActiveEyeFlare) < 0.22f,
+            )
+            assertTrue(
+                "Unexpected stretch jump at frame=$frame: $prevStretch -> ${motion.retinaStretch}",
+                abs(motion.retinaStretch - prevStretch) < 0.08f,
+            )
+            assertTrue(
+                "Unexpected tilt jump at frame=$frame: $prevTilt -> ${motion.expressionTiltDeg}",
+                abs(motion.expressionTiltDeg - prevTilt) < 0.35f,
+            )
+            assertTrue(
+                "Unexpected shell flare jump at frame=$frame: $prevFlare -> ${motion.flare}",
+                abs(motion.flare - prevFlare) < 0.18f,
+            )
+
+            prevPhase = motion.phase
+            prevFocus = motion.eyeFocusScale
+            prevEyeFlare = motion.eyeFlare
+            prevActiveEyeFlare = motion.activeEyeFlare
+            prevIrisRot = motion.irisFiligreeRotationDeg
+            prevStretch = motion.retinaStretch
+            prevTilt = motion.expressionTiltDeg
+            prevFlare = motion.flare
+        }
+
+        assertTrue("Expected multiple phase wraps during test ($phaseWraps)", phaseWraps >= 2)
+        assertTrue("Expected shell flare to activate during test", sawShellFlare)
+        assertTrue(
+            "Expected iris rotation to accelerate smoothly during flare ($peakIrisStep > $settledIrisStep)",
+            peakIrisStep > settledIrisStep * 1.4f,
+        )
+    }
+
+    @Test
+    fun sensorFocusBiasDoesNotCompoundWhenEyeFocusDisabled() {
+        val motion = EyeMotion(Random(31))
+        var now = 0L
+        motion.advance(now, eyeFocusEnabled = false, ghostGender = GhostGender.FEMALE)
+
+        // Feed steady +0.08 focus bias for 2 seconds with eyeFocusEnabled = false
+        repeat(120) {
+            now += 16L
+            motion.onSensorGaze(
+                SensorGazeSample(
+                    x = 0.2f,
+                    y = 0f,
+                    focusBias = 0.08f,
+                    attentionPulse = 0f,
+                    triggerBlink = false,
+                    timestampMs = now,
+                ),
+            )
+            motion.advance(now, eyeFocusEnabled = false, ghostGender = GhostGender.FEMALE)
+        }
+
+        // Must settle near 1.08 instead of compounding toward the 1.24 clamp
+        assertEquals(
+            "Expected sensor focus bias to compose without compounding",
+            1.08f,
+            motion.eyeFocusScale,
+            0.015f,
+        )
     }
 }

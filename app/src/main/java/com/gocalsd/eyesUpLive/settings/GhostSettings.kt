@@ -51,7 +51,7 @@ enum class ShellEffect(val label: String, val description: String) {
     ELECTRICAL_SURGE("Electrical Surge", "Energy web tinted to eye; shake to spike"),
     COSMIC("Cosmic", "Starlit nebula shell; shake for stardust"),
     FLORA("Floral Vines", "Vines & blossoms grow; shake for petals"),
-    SOLAR("Solar Flames", "Flames radiate & scorch shell; shake to erupt"),
+    SOLAR("Solar Flames", "Flames intensify with device heat; shake to erupt"),
 }
 
 /**
@@ -74,9 +74,69 @@ enum class GhostSize(
  * Structural Ghost shell geometry variants instantiated via
  * [com.gocalsd.eyesUpLive.shell.createGhostShell].
  */
-enum class GhostShellStyle(val label: String, val description: String) {
-    CLASSIC("Classic", "Iconic winged diamond shell"),
-    SPHERE("Orbital Sphere", "Segmented circular shell with gimbal rings"),
+enum class GhostShellStyle(
+    val label: String,
+    val description: String,
+    val secondaryAccentDescription: String,
+) {
+    CLASSIC(
+        label = "Little Light",
+        description = "You ghost who fought the Witness",
+        secondaryAccentDescription = "Top and bottom shell tips",
+    ),
+    SPHERE(
+        label = "Orbital",
+        description = "For ghost who want to conceal their feelings",
+        secondaryAccentDescription = "Orbital inlays and polar keystones",
+    ),
+    HEX_BASTION(
+        label = "Bastion",
+        description = "For ghost who serve to protect",
+        secondaryAccentDescription = "Crown hex crests and flank brackets",
+    ),
+    ASTROLABE(
+        label = "Astrolabe",
+        description = "For ghost who take inspiration from ancient relics of the past",
+        secondaryAccentDescription = "Orbital ring inlays, brackets, and spire finials",
+    ),
+    VALKYRIE(
+        label = "Valkyrie",
+        description = "For ghost who take inspiration from moths and fairies",
+        secondaryAccentDescription = "Swept wing stripes, visor crests, and keel tip",
+    ),
+    PRISM_MONOLITH(
+        label = "Monolith",
+        description = "For ghost who take the responsibility of broadcasting radio signals back to the tower",
+        secondaryAccentDescription = "Faceted crystal prism cores and monolith inlays",
+    ),
+    LUCENT_COWL(
+        label = "Lucent Cowl",
+        description = "For ghost forged in royalty",
+        secondaryAccentDescription = "Inner brow prongs, gorget recess, and under-cradle",
+    ),
+}
+
+/**
+ * Stylistic expression and motion personality preset applied to the Ghost eye rendering
+ * ([com.gocalsd.eyesUpLive.retina.GhostEye]) and motion dynamics
+ * ([com.gocalsd.eyesUpLive.retina.EyeMotion]).
+ */
+enum class GhostGender(
+    val label: String,
+    val description: String,
+) {
+    NEUTRAL(
+        label = "Neutral",
+        description = "Balanced Ghost lens and steady motion",
+    ),
+    MALE(
+        label = "Male",
+        description = "Angular tactical brow, crisp reticle, and snappy gaze",
+    ),
+    FEMALE(
+        label = "Female",
+        description = "Swept winged aperture, luminous iris, and fluid motion",
+    ),
 }
 
 /**
@@ -89,8 +149,11 @@ enum class GhostShellStyle(val label: String, val description: String) {
  */
 data class GhostSettings(
     val eyeColor: Int = DEFAULT_EYE_COLOR,
+    val ghostGender: GhostGender = GhostGender.NEUTRAL,
     val eyeFocusFlareEnabled: Boolean = false,
     val eyeStretchEnabled: Boolean = false,
+    val eyeTrackingEnabled: Boolean = false,
+    val notificationAlertsEnabled: Boolean = false,
     val eyeEffect: EyeEffect = EyeEffect.NONE,
     val eyeEffectColor: Int = DEFAULT_EFFECT_COLOR,
     val shellStyle: GhostShellStyle = GhostShellStyle.CLASSIC,
@@ -282,14 +345,23 @@ class GhostSettingsStore internal constructor(
         } else {
             GhostSize.MEDIUM
         }
+        val storedGhostGender = prefs[KEY_GHOST_GENDER]
+        val ghostGender = if (storedGhostGender != null) {
+            GhostGender.entries.firstOrNull { it.name == storedGhostGender } ?: GhostGender.NEUTRAL
+        } else {
+            GhostGender.NEUTRAL
+        }
         val effectColor = prefs[KEY_EFFECT_COLOR]
             ?: prefs[KEY_LEGACY_FOG_COLOR]
             ?: GhostSettings.DEFAULT_EFFECT_COLOR
 
         return GhostSettings(
             eyeColor = prefs[KEY_EYE_COLOR] ?: GhostSettings.DEFAULT_EYE_COLOR,
+            ghostGender = ghostGender,
             eyeFocusFlareEnabled = prefs[KEY_EYE_FOCUS_FLARE] ?: false,
             eyeStretchEnabled = prefs[KEY_EYE_STRETCH] ?: false,
+            eyeTrackingEnabled = prefs[KEY_EYE_TRACKING] ?: false,
+            notificationAlertsEnabled = prefs[KEY_NOTIFICATION_ALERTS] ?: false,
             eyeEffect = effect,
             eyeEffectColor = effectColor,
             shellStyle = shellStyle,
@@ -308,8 +380,11 @@ class GhostSettingsStore internal constructor(
 
     private fun writeToPrefs(prefs: MutablePreferences, updated: GhostSettings) {
         prefs[KEY_EYE_COLOR] = updated.eyeColor
+        prefs[KEY_GHOST_GENDER] = updated.ghostGender.name
         prefs[KEY_EYE_FOCUS_FLARE] = updated.eyeFocusFlareEnabled
         prefs[KEY_EYE_STRETCH] = updated.eyeStretchEnabled
+        prefs[KEY_EYE_TRACKING] = updated.eyeTrackingEnabled
+        prefs[KEY_NOTIFICATION_ALERTS] = updated.notificationAlertsEnabled
         prefs[KEY_EYE_EFFECT] = updated.eyeEffect.name
         prefs[KEY_EFFECT_COLOR] = updated.eyeEffectColor
         prefs[KEY_SHELL_STYLE] = updated.shellStyle.name
@@ -333,8 +408,11 @@ class GhostSettingsStore internal constructor(
 
     companion object {
         private val KEY_EYE_COLOR = intPreferencesKey("eye_color")
+        private val KEY_GHOST_GENDER = stringPreferencesKey("ghost_gender")
         private val KEY_EYE_FOCUS_FLARE = booleanPreferencesKey("eye_focus_flare")
         private val KEY_EYE_STRETCH = booleanPreferencesKey("eye_stretch")
+        private val KEY_EYE_TRACKING = booleanPreferencesKey("eye_tracking_enabled")
+        private val KEY_NOTIFICATION_ALERTS = booleanPreferencesKey("notification_alerts_enabled")
         private val KEY_EYE_EFFECT = stringPreferencesKey("eye_effect")
         private val KEY_EFFECT_COLOR = intPreferencesKey("eye_effect_color")
         private val KEY_SHELL_STYLE = stringPreferencesKey("shell_style")

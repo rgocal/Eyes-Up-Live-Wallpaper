@@ -10,6 +10,7 @@ import android.graphics.RadialGradient
 import android.graphics.Shader
 import com.gocalsd.eyesUpLive.listeners.BatteryState
 import com.gocalsd.eyesUpLive.settings.EyeEffect
+import com.gocalsd.eyesUpLive.settings.GhostGender
 import com.gocalsd.eyesUpLive.settings.GhostSettings
 import kotlin.math.PI
 import kotlin.math.cos
@@ -46,6 +47,7 @@ class GhostEye {
     private val glyphPath = Path()
     private val shutterPath = Path()
     private val arcPath = Path()
+    private val expressionPath = Path()
 
     fun draw(
         canvas: Canvas, center: PointF, radius: Float, paint: Paint, gaze: PointF,
@@ -69,6 +71,11 @@ class GhostEye {
         thermalJitterX: Float = 0f,
         thermalJitterY: Float = 0f,
         flashlightLevel: Float = 0f,
+        notificationBeaconLevel: Float = 0f,
+        notificationAlertFlare: Float = 0f,
+        notificationPingProgress: Float = 0f,
+        ghostGender: GhostGender = GhostGender.NEUTRAL,
+        irisRotationDeg: Float = Float.NaN,
     ) {
         if (radius <= 0f) return
 
@@ -158,17 +165,46 @@ class GhostEye {
             canvas.drawCircle(0f, 0f, 0.96f, paint)
             paint.shader = null
             paint.style = Paint.Style.STROKE
+            val bezelColors = when (ghostGender) {
+                GhostGender.MALE -> intArrayOf(0xffd2dde4.toInt(), 0xff52646f.toInt(), 0xff161f27.toInt())
+                GhostGender.FEMALE -> intArrayOf(0xfff4f8fb.toInt(), 0xff8195a3.toInt(), 0xff2b3946.toInt())
+                GhostGender.NEUTRAL -> intArrayOf(0xffe6edf0.toInt(), 0xff687982.toInt(), 0xff212d37.toInt())
+            }
             paint.shader = LinearGradient(
                 -0.7f, -0.8f, 0.7f, 0.9f,
-                intArrayOf(0xffe6edf0.toInt(), 0xff687982.toInt(), 0xff212d37.toInt()),
+                bezelColors,
                 null, Shader.TileMode.CLAMP
             )
-            paint.strokeWidth = 0.095f
+            paint.strokeWidth = when (ghostGender) {
+                GhostGender.MALE -> 0.106f
+                GhostGender.FEMALE -> 0.088f
+                GhostGender.NEUTRAL -> 0.095f
+            }
             canvas.drawCircle(0f, 0f, 0.9f, paint)
             paint.shader = null
+            if (ghostGender == GhostGender.MALE) {
+                paint.color = 0xff152028.toInt()
+                paint.strokeWidth = 0.022f
+                for (notch in 0 until 4) {
+                    val angle = (notch * 90.0 + 45.0) * PI / 180.0
+                    canvas.drawLine(
+                        (0.835f * cos(angle)).toFloat(), (0.835f * sin(angle)).toFloat(),
+                        (0.955f * cos(angle)).toFloat(), (0.955f * sin(angle)).toFloat(),
+                        paint,
+                    )
+                }
+            }
             paint.color = 0xff16232b.toInt()
             paint.strokeWidth = 0.035f
             canvas.drawCircle(0f, 0f, 0.81f, paint)
+            if (ghostGender == GhostGender.FEMALE) {
+                paint.color = withAlpha(
+                    blendColor(activeEyeColor, Color.WHITE, 0.42f),
+                    (92f * clampedFlicker).toInt().coerceIn(0, 255),
+                )
+                paint.strokeWidth = 0.015f
+                canvas.drawCircle(0f, 0f, 0.80f, paint)
+            }
 
             val lensShadowTint = blendColor(0xff101c26.toInt(), activeEyeColor, 0.14f * clampedFlicker)
             paint.style = Paint.Style.FILL
@@ -193,7 +229,13 @@ class GhostEye {
                 ((0x30 + 0x55 * clampedFlare) * effectiveBrightness).toInt().coerceIn(0, 255)
             )
             val haloOuter = withAlpha(activeEyeColor, 0x00)
-            val haloRadius = (0.66f + clampedFlare * 0.16f) * (0.85f + 0.15f * clampedVitality) * (0.70f + 0.30f * clampedFlicker)
+            val haloScale = when (ghostGender) {
+                GhostGender.FEMALE -> 1.12f
+                GhostGender.MALE -> 0.95f
+                GhostGender.NEUTRAL -> 1f
+            }
+            val haloRadius = (0.66f + clampedFlare * 0.16f) * haloScale *
+                (0.85f + 0.15f * clampedVitality) * (0.70f + 0.30f * clampedFlicker)
             val glyphFill = withAlpha(
                 blendColor(activeEyeColor, Color.WHITE, (0.32f + clampedFlare * 0.48f) * effectiveBrightness),
                 (255 * (pulse + clampedFlare * (1f - pulse)) * effectiveBrightness).toInt().coerceIn(0, 255)
@@ -250,6 +292,28 @@ class GhostEye {
             canvas.drawCircle(0f, 0f, haloRadius, paint)
             paint.shader = null
 
+            when (ghostGender) {
+                GhostGender.MALE -> drawMaleIrisReticle(
+                    canvas, paint, activeEyeColor, clampedFlare, effectiveBrightness,
+                )
+                GhostGender.FEMALE -> drawFemaleIrisFiligree(
+                    canvas = canvas,
+                    paint = paint,
+                    accentColor = activeEyeColor,
+                    phase = phase,
+                    flare = clampedFlare,
+                    brightness = effectiveBrightness,
+                    irisRotationDeg = irisRotationDeg,
+                )
+                GhostGender.NEUTRAL -> Unit
+            }
+
+            canvas.save()
+            when (ghostGender) {
+                GhostGender.MALE -> canvas.scale(1.06f, 0.95f)
+                GhostGender.FEMALE -> canvas.scale(0.94f, 1.06f)
+                GhostGender.NEUTRAL -> Unit
+            }
             if (clampedStretch <= 0.001f) {
                 paint.color = glyphFill
                 glyphPath.reset()
@@ -266,7 +330,7 @@ class GhostEye {
                 paint.style = Paint.Style.STROKE
                 canvas.drawLine(0f, -0.48f, 0f, -0.12f, paint)
                 canvas.drawLine(0f, 0.12f, 0f, 0.48f, paint)
-                canvas.drawCircle(0f, 0f, 0.12f, paint)
+                canvas.drawCircle(0f, 0f, if (ghostGender == GhostGender.MALE) 0.135f else 0.12f, paint)
             } else {
                 val split = clampedStretch * 0.135f
                 val stretchY = 1f + clampedStretch * 0.16f
@@ -310,14 +374,19 @@ class GhostEye {
                 paint.color = glyphDetail
                 canvas.drawCircle(0f, 0f, 0.12f, paint)
             }
+            canvas.restore()
 
             paint.style = Paint.Style.FILL
             paint.color = coreDot
-            canvas.drawCircle(0f, 0f, 0.075f, paint)
-            if (clampedFlare > 0.04f) {
+            canvas.drawCircle(0f, 0f, if (ghostGender == GhostGender.FEMALE) 0.082f else 0.075f, paint)
+            if (ghostGender == GhostGender.FEMALE) {
+                drawFemaleStarlightCatchlight(canvas, paint, coreDot, effectiveBrightness)
+            }
+            if (clampedFlare > 0.01f) {
+                val ringStrength = ((clampedFlare - 0.01f) / 0.99f).coerceIn(0f, 1f)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 0.016f
-                paint.color = withAlpha(coreDot, (175f * clampedFlare).toInt().coerceIn(0, 255))
+                paint.color = withAlpha(coreDot, (175f * ringStrength).toInt().coerceIn(0, 255))
                 canvas.drawCircle(0f, 0f, 0.22f + clampedFlare * 0.34f, paint)
             }
             if (clampedThermalStress > 0.06f) {
@@ -343,12 +412,27 @@ class GhostEye {
                 drawLowBatteryWarningRim(canvas, paint, clampedLowBattery, clampedFlicker, clampedGlitch, phase, glitchSeed)
             }
 
+            // Gender-styled inner aperture brow / arched upper eyelid contour
+            when (ghostGender) {
+                GhostGender.MALE -> drawMaleTacticalBrow(canvas, paint, activeEyeColor, clampedFlicker)
+                GhostGender.FEMALE -> drawFemaleArchedLid(canvas, paint, activeEyeColor, clampedFlicker)
+                GhostGender.NEUTRAL -> Unit
+            }
+
             canvas.restore()
 
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 0.025f
             paint.color = arcHighlight
             canvas.drawArc(-0.7f, -0.7f, 0.7f, 0.7f, 207f, 72f, false, paint)
+            if (ghostGender == GhostGender.FEMALE) {
+                paint.strokeWidth = 0.018f
+                paint.color = withAlpha(
+                    blendColor(activeEyeColor, Color.WHITE, 0.50f),
+                    (90f * effectiveBrightness).toInt().coerceIn(0, 255),
+                )
+                canvas.drawArc(-0.71f, -0.71f, 0.71f, 0.71f, 34f, 112f, false, paint)
+            }
 
             val closure = blink.coerceIn(0f, 1f)
             if (closure > 0f) {
@@ -386,6 +470,24 @@ class GhostEye {
                     canvas.drawCircle(0f, 0f, aperture, paint)
                 }
             }
+            if (ghostGender == GhostGender.FEMALE) {
+                drawFemaleWingedFins(canvas, paint, activeEyeColor, closure, clampedFlicker)
+            }
+            val clampedBeacon = notificationBeaconLevel.coerceIn(0f, 1f)
+            val clampedNotifFlare = notificationAlertFlare.coerceIn(0f, 1f)
+            val clampedPing = notificationPingProgress.coerceIn(0f, 1f)
+            if (clampedBeacon > 0.01f || clampedNotifFlare > 0.01f || clampedPing > 0.001f) {
+                drawNotificationTransmissionBeacon(
+                    canvas = canvas,
+                    paint = paint,
+                    accentColor = activeEyeColor,
+                    phase = phase,
+                    beaconLevel = clampedBeacon,
+                    alertFlare = clampedNotifFlare,
+                    pingProgress = clampedPing,
+                    eyeFlicker = clampedFlicker,
+                )
+            }
             if (clampedFlashlight > 0.01f && closure < 0.96f) {
                 drawFlashlightForwardBeam(
                     canvas = canvas,
@@ -404,6 +506,491 @@ class GhostEye {
             paint.style = Paint.Style.FILL
             paint.color = Color.WHITE
             canvas.restore()
+        }
+    }
+
+    /**
+     * Precision concentric tactical reticle and corner brackets rendered behind the retina for
+     * [GhostGender.MALE].
+     */
+    private fun drawMaleIrisReticle(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        flare: Float,
+        brightness: Float,
+    ) {
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevWidth = paint.strokeWidth
+        try {
+            val reticleColor = blendColor(accentColor, Color.WHITE, 0.30f + flare * 0.25f)
+            val baseAlpha = ((105f + 75f * flare) * brightness).toInt().coerceIn(0, 255)
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.BUTT
+
+            // Crisp concentric tactical ring
+            paint.strokeWidth = 0.016f
+            paint.color = withAlpha(reticleColor, (baseAlpha * 0.72f).toInt().coerceIn(0, 255))
+            canvas.drawCircle(0f, 0f, 0.49f, paint)
+
+            // Four bold cardinal range ticks (N / E / S / W)
+            paint.strokeWidth = 0.024f
+            paint.color = withAlpha(reticleColor, baseAlpha)
+            for (i in 0 until 4) {
+                val angle = i * PI / 2.0
+                val c = cos(angle).toFloat()
+                val s = sin(angle).toFloat()
+                canvas.drawLine(c * 0.42f, s * 0.42f, c * 0.56f, s * 0.56f, paint)
+            }
+
+            // Four angled tactical lock-on corner brackets
+            paint.strokeWidth = 0.018f
+            paint.color = withAlpha(reticleColor, (baseAlpha * 0.85f).toInt().coerceIn(0, 255))
+            for (i in 0 until 4) {
+                val startDeg = i * 90f + 33f
+                canvas.drawArc(-0.57f, -0.57f, 0.57f, 0.57f, startDeg, 24f, false, paint)
+            }
+        } finally {
+            paint.style = prevStyle
+            paint.strokeCap = prevCap
+            paint.strokeWidth = prevWidth
+        }
+    }
+
+    /**
+     * Delicate luminous radial filigree ticks rendered around the iris for [GhostGender.FEMALE].
+     */
+    private fun drawFemaleIrisFiligree(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        phase: Float,
+        flare: Float,
+        brightness: Float,
+        irisRotationDeg: Float = Float.NaN,
+    ) {
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevWidth = paint.strokeWidth
+        try {
+            val shimmer = (0.85 + 0.15 * sin(phase * 4.0 * PI)).toFloat()
+            val filigreeColor = blendColor(accentColor, Color.WHITE, 0.48f + flare * 0.25f)
+            val baseAlpha = ((95f + 70f * flare) * brightness * shimmer).toInt().coerceIn(0, 255)
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+
+            // Soft fine outer iris ring
+            paint.strokeWidth = 0.012f
+            paint.color = withAlpha(filigreeColor, (baseAlpha * 0.58f).toInt().coerceIn(0, 255))
+            canvas.drawCircle(0f, 0f, 0.47f, paint)
+
+            // 12 gentle rotating radial jewel-ticks driven by a continuous 0..360° angle
+            paint.strokeWidth = 0.014f
+            paint.color = withAlpha(filigreeColor, baseAlpha)
+            val rotOffset = if (irisRotationDeg.isFinite()) {
+                Math.toRadians(irisRotationDeg.toDouble())
+            } else {
+                femaleIrisFiligreeRotationRad(phase)
+            }
+            for (i in 0 until 12) {
+                val angle = rotOffset + i * (PI / 6.0)
+                val innerR = if (i % 2 == 0) 0.41f else 0.44f
+                val outerR = if (i % 2 == 0) 0.53f else 0.50f
+                val c = cos(angle).toFloat()
+                val s = sin(angle).toFloat()
+                canvas.drawLine(c * innerR, s * innerR, c * outerR, s * outerR, paint)
+            }
+        } finally {
+            paint.style = prevStyle
+            paint.strokeCap = prevCap
+            paint.strokeWidth = prevWidth
+        }
+    }
+
+    /**
+     * Crisp 4-point starlight catchlight and secondary specular glint inside the lens core for
+     * [GhostGender.FEMALE].
+     */
+    private fun drawFemaleStarlightCatchlight(
+        canvas: Canvas,
+        paint: Paint,
+        coreDotColor: Int,
+        brightness: Float,
+    ) {
+        val prevStyle = paint.style
+        try {
+            val glintAlpha = (230f * brightness).toInt().coerceIn(0, 255)
+            val sx = 0.135f
+            val sy = -0.145f
+            val longArm = 0.072f
+            val waist = 0.017f
+            expressionPath.reset()
+            expressionPath.moveTo(sx, sy - longArm)
+            expressionPath.lineTo(sx + waist, sy - waist)
+            expressionPath.lineTo(sx + longArm, sy)
+            expressionPath.lineTo(sx + waist, sy + waist)
+            expressionPath.lineTo(sx, sy + longArm)
+            expressionPath.lineTo(sx - waist, sy + waist)
+            expressionPath.lineTo(sx - longArm, sy)
+            expressionPath.lineTo(sx - waist, sy - waist)
+            expressionPath.close()
+
+            paint.style = Paint.Style.FILL
+            paint.color = withAlpha(Color.WHITE, glintAlpha)
+            canvas.drawPath(expressionPath, paint)
+
+            // Subtle secondary jewel glint diagonally opposite
+            paint.color = withAlpha(coreDotColor, (165f * brightness).toInt().coerceIn(0, 255))
+            canvas.drawCircle(-0.145f, 0.125f, 0.026f, paint)
+        } finally {
+            paint.style = prevStyle
+        }
+    }
+
+    /**
+     * Angular machined upper brow visor inside the clipped lens cavity for [GhostGender.MALE].
+     */
+    private fun drawMaleTacticalBrow(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        eyeFlicker: Float,
+    ) {
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevWidth = paint.strokeWidth
+        try {
+            expressionPath.reset()
+            expressionPath.moveTo(-0.82f, -0.84f)
+            expressionPath.lineTo(0.82f, -0.84f)
+            expressionPath.lineTo(0.82f, -0.57f)
+            expressionPath.lineTo(0.28f, -0.47f)
+            expressionPath.lineTo(0f, -0.435f)
+            expressionPath.lineTo(-0.28f, -0.47f)
+            expressionPath.lineTo(-0.82f, -0.57f)
+            expressionPath.close()
+
+            paint.style = Paint.Style.FILL
+            paint.shader = LinearGradient(
+                0f, -0.80f, 0f, -0.43f,
+                intArrayOf(0xff344754.toInt(), 0xff16222c.toInt(), 0xff091017.toInt()),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawPath(expressionPath, paint)
+            paint.shader = null
+
+            // Crisp beveled steel lower ridge on the brow plate
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeWidth = 0.024f
+            paint.color = 0xff7a93a2.toInt()
+            expressionPath.reset()
+            expressionPath.moveTo(-0.78f, -0.56f)
+            expressionPath.lineTo(-0.28f, -0.47f)
+            expressionPath.lineTo(0f, -0.435f)
+            expressionPath.lineTo(0.28f, -0.47f)
+            expressionPath.lineTo(0.78f, -0.56f)
+            canvas.drawPath(expressionPath, paint)
+
+            // Faint under-brow eye-color bounce highlight
+            paint.strokeWidth = 0.011f
+            paint.color = withAlpha(
+                blendColor(accentColor, Color.WHITE, 0.25f),
+                (95f * eyeFlicker).toInt().coerceIn(0, 255),
+            )
+            expressionPath.reset()
+            expressionPath.moveTo(-0.68f, -0.535f)
+            expressionPath.lineTo(-0.27f, -0.452f)
+            expressionPath.lineTo(0f, -0.418f)
+            expressionPath.lineTo(0.27f, -0.452f)
+            expressionPath.lineTo(0.68f, -0.535f)
+            canvas.drawPath(expressionPath, paint)
+        } finally {
+            paint.shader = null
+            paint.style = prevStyle
+            paint.strokeCap = prevCap
+            paint.strokeWidth = prevWidth
+        }
+    }
+
+    /**
+     * Graceful arched upper eyelid crescent inside the clipped lens cavity for
+     * [GhostGender.FEMALE].
+     */
+    private fun drawFemaleArchedLid(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        eyeFlicker: Float,
+    ) {
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevWidth = paint.strokeWidth
+        try {
+            expressionPath.reset()
+            expressionPath.moveTo(-0.82f, -0.84f)
+            expressionPath.lineTo(0.82f, -0.84f)
+            expressionPath.lineTo(0.82f, -0.34f)
+            expressionPath.cubicTo(0.54f, -0.60f, 0.24f, -0.69f, 0f, -0.69f)
+            expressionPath.cubicTo(-0.24f, -0.69f, -0.54f, -0.60f, -0.82f, -0.34f)
+            expressionPath.close()
+
+            paint.style = Paint.Style.FILL
+            paint.shader = LinearGradient(
+                0f, -0.80f, 0f, -0.34f,
+                intArrayOf(0xff3e5361.toInt(), 0xff1b2833.toInt(), 0xff0d151e.toInt()),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawPath(expressionPath, paint)
+            paint.shader = null
+
+            // Delicate luminous arched eyeliner rim
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeWidth = 0.022f
+            paint.color = withAlpha(
+                blendColor(accentColor, Color.WHITE, 0.52f),
+                (175f * eyeFlicker).toInt().coerceIn(0, 255),
+            )
+            expressionPath.reset()
+            expressionPath.moveTo(-0.77f, -0.38f)
+            expressionPath.cubicTo(-0.52f, -0.61f, -0.23f, -0.69f, 0f, -0.69f)
+            expressionPath.cubicTo(0.23f, -0.69f, 0.52f, -0.61f, 0.77f, -0.38f)
+            canvas.drawPath(expressionPath, paint)
+        } finally {
+            paint.shader = null
+            paint.style = prevStyle
+            paint.strokeCap = prevCap
+            paint.strokeWidth = prevWidth
+        }
+    }
+
+    /**
+     * Symmetric swept geometric corner lash-fins anchored cleanly along the upper-outer bezel
+     * corners (leaving 12 o'clock clear for the notification beacon) for [GhostGender.FEMALE].
+     */
+    private fun drawFemaleWingedFins(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        blinkClosure: Float,
+        eyeFlicker: Float,
+    ) {
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevWidth = paint.strokeWidth
+        val highlightColor = withAlpha(
+            blendColor(accentColor, Color.WHITE, 0.58f),
+            (215f * eyeFlicker).toInt().coerceIn(0, 255),
+        )
+        try {
+            for (side in floatArrayOf(-1f, 1f)) {
+                canvas.save()
+                canvas.scale(side, 1f)
+                if (blinkClosure > 0.001f) {
+                    canvas.rotate(blinkClosure * 11f, 0.76f, -0.24f)
+                }
+
+                // 1) Primary outer swept wing blade
+                drawWingFinBlade(
+                    canvas = canvas,
+                    paint = paint,
+                    baseLowerX = 0.76f, baseLowerY = -0.17f,
+                    baseUpperX = 0.71f, baseUpperY = -0.34f,
+                    ctrlUpperX = 0.96f, ctrlUpperY = -0.39f,
+                    tipX = 1.21f, tipY = -0.49f,
+                    ctrlLowerX = 0.98f, ctrlLowerY = -0.26f,
+                    highlightColor = highlightColor,
+                )
+
+                // 2) Mid swept accent fin
+                drawWingFinBlade(
+                    canvas = canvas,
+                    paint = paint,
+                    baseLowerX = 0.70f, baseLowerY = -0.39f,
+                    baseUpperX = 0.62f, baseUpperY = -0.52f,
+                    ctrlUpperX = 0.80f, ctrlUpperY = -0.61f,
+                    tipX = 1.01f, tipY = -0.73f,
+                    ctrlLowerX = 0.85f, ctrlLowerY = -0.51f,
+                    highlightColor = highlightColor,
+                )
+
+                // 3) Inner delicate upper fin
+                drawWingFinBlade(
+                    canvas = canvas,
+                    paint = paint,
+                    baseLowerX = 0.59f, baseLowerY = -0.56f,
+                    baseUpperX = 0.50f, baseUpperY = -0.66f,
+                    ctrlUpperX = 0.63f, ctrlUpperY = -0.75f,
+                    tipX = 0.78f, tipY = -0.87f,
+                    ctrlLowerX = 0.69f, ctrlLowerY = -0.68f,
+                    highlightColor = highlightColor,
+                )
+
+                canvas.restore()
+            }
+        } finally {
+            paint.shader = null
+            paint.style = prevStyle
+            paint.strokeCap = prevCap
+            paint.strokeWidth = prevWidth
+        }
+    }
+
+    private fun drawWingFinBlade(
+        canvas: Canvas,
+        paint: Paint,
+        baseLowerX: Float,
+        baseLowerY: Float,
+        baseUpperX: Float,
+        baseUpperY: Float,
+        ctrlUpperX: Float,
+        ctrlUpperY: Float,
+        tipX: Float,
+        tipY: Float,
+        ctrlLowerX: Float,
+        ctrlLowerY: Float,
+        highlightColor: Int,
+    ) {
+        expressionPath.reset()
+        expressionPath.moveTo(baseLowerX, baseLowerY)
+        expressionPath.quadTo(ctrlLowerX, ctrlLowerY, tipX, tipY)
+        expressionPath.quadTo(ctrlUpperX, ctrlUpperY, baseUpperX, baseUpperY)
+        expressionPath.close()
+
+        // Dark outer bevel stroke for crisp separation over light or dark shells
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeWidth = 0.022f
+        paint.color = 0xdd091119.toInt()
+        canvas.drawPath(expressionPath, paint)
+
+        // Satin metallic blade body
+        paint.style = Paint.Style.FILL
+        paint.shader = LinearGradient(
+            baseLowerX, baseLowerY, tipX, tipY,
+            intArrayOf(0xff2c3d49.toInt(), 0xff5a7180.toInt(), 0xffdce7ee.toInt()),
+            null,
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawPath(expressionPath, paint)
+        paint.shader = null
+
+        // Luminous swept upper edge highlight tinted with the eye color
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.014f
+        paint.color = highlightColor
+        expressionPath.reset()
+        expressionPath.moveTo(baseUpperX, baseUpperY)
+        expressionPath.quadTo(ctrlUpperX, ctrlUpperY, tipX, tipY)
+        canvas.drawPath(expressionPath, paint)
+    }
+
+    /**
+     * Renders the Destiny Ghost "Incoming Transmission" comm-link indicator at the 12 o'clock top
+     * rim of the eye bezel (pointing toward the status bar) plus expanding dual signal waves on
+     * fresh notification arrival.
+     */
+    private fun drawNotificationTransmissionBeacon(
+        canvas: Canvas,
+        paint: Paint,
+        accentColor: Int,
+        phase: Float,
+        beaconLevel: Float,
+        alertFlare: Float,
+        pingProgress: Float,
+        eyeFlicker: Float,
+    ) {
+        val prevCap = paint.strokeCap
+        val prevStyle = paint.style
+        try {
+            val beaconTint = blendColor(accentColor, NOTIFICATION_BEACON_ACCENT, 0.32f)
+            val brightCore = blendColor(beaconTint, Color.WHITE, 0.72f)
+            val visibility = (0.35f + 0.65f * eyeFlicker).coerceIn(0f, 1f)
+
+            // 1. Expanding dual transmission signal waves radiating upward on notification arrival
+            if (pingProgress > 0.001f && pingProgress < 0.999f) {
+                paint.shader = null
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                for (waveIndex in 0 until 2) {
+                    val localProgress = ((pingProgress - waveIndex * 0.22f) / 0.78f).coerceIn(0f, 1f)
+                    if (localProgress <= 0f || localProgress >= 1f) continue
+                    val eased = 1f - (1f - localProgress) * (1f - localProgress)
+                    val waveRadius = 0.96f + eased * 0.88f
+                    val fade = (1f - localProgress) * (1f - localProgress)
+                    val sweep = 68f + eased * 28f
+                    val startAngle = -90f - sweep * 0.5f
+
+                    paint.strokeWidth = 0.060f * (1f - 0.35f * localProgress)
+                    paint.color = withAlpha(beaconTint, (120f * fade * visibility).toInt().coerceIn(0, 255))
+                    canvas.drawArc(
+                        -waveRadius, -waveRadius, waveRadius, waveRadius,
+                        startAngle, sweep, false, paint,
+                    )
+
+                    paint.strokeWidth = 0.022f * (1f - 0.25f * localProgress)
+                    paint.color = withAlpha(brightCore, (225f * fade * visibility).toInt().coerceIn(0, 255))
+                    canvas.drawArc(
+                        -waveRadius, -waveRadius, waveRadius, waveRadius,
+                        startAngle, sweep, false, paint,
+                    )
+                }
+            }
+
+            // 2. Persistent rhythmic top-rim beacon pip & comm brackets while unread notifications remain
+            val presence = maxOf(beaconLevel, alertFlare)
+            if (presence > 0.01f) {
+                // Smooth breathing pulse (~1.33s cadence) boosted immediately during an arrival alert
+                val breath = 0.52f + 0.48f * (0.5f + 0.5f * sin(phase * 6.0 * PI).toFloat())
+                val intensity = (presence * (breath + alertFlare * (1f - breath)) * visibility).coerceIn(0f, 1f)
+
+                // Soft glowing halo nestled at 12 o'clock on the bezel
+                val pipY = -0.90f
+                val haloR = 0.20f + 0.12f * alertFlare + 0.04f * breath
+                paint.style = Paint.Style.FILL
+                paint.shader = RadialGradient(
+                    0f, pipY, haloR,
+                    intArrayOf(
+                        withAlpha(brightCore, (185f * intensity).toInt().coerceIn(0, 255)),
+                        withAlpha(beaconTint, (95f * intensity).toInt().coerceIn(0, 255)),
+                        withAlpha(beaconTint, 0),
+                    ),
+                    floatArrayOf(0f, 0.48f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+                canvas.drawCircle(0f, pipY, haloR, paint)
+                paint.shader = null
+
+                // Crisp top comm-link arc flanking the pip
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                val arcR = 1.01f + 0.03f * alertFlare
+                paint.strokeWidth = 0.026f
+                paint.color = withAlpha(beaconTint, (190f * intensity).toInt().coerceIn(0, 255))
+                canvas.drawArc(-arcR, -arcR, arcR, arcR, -110f, 40f, false, paint)
+
+                // Luminous diamond pip right on the top bezel
+                val pipHalfW = 0.055f + 0.018f * alertFlare
+                val pipHalfH = 0.042f + 0.014f * alertFlare
+                glyphPath.reset()
+                glyphPath.moveTo(0f, pipY - pipHalfH)
+                glyphPath.lineTo(pipHalfW, pipY)
+                glyphPath.lineTo(0f, pipY + pipHalfH)
+                glyphPath.lineTo(-pipHalfW, pipY)
+                glyphPath.close()
+                paint.style = Paint.Style.FILL
+                paint.color = withAlpha(brightCore, (245f * intensity).toInt().coerceIn(0, 255))
+                canvas.drawPath(glyphPath, paint)
+            }
+        } finally {
+            paint.shader = null
+            paint.strokeCap = prevCap
+            paint.style = prevStyle
         }
     }
 
@@ -1036,7 +1623,7 @@ class GhostEye {
             val sparkCount = 2 + (lowBatterySeverity * 3f).toInt()
             val coreColor = blendColor(LOW_BATTERY_WARN_COLOR, Color.WHITE, 0.72f)
             for (i in 0 until sparkCount) {
-                val baseAngle = glitchHash(glitchSeed, i, 31) * 2.0 * PI + phase * 1.5
+                val baseAngle = glitchHash(glitchSeed, i, 31) * 2.0 * PI + phase * 2.0 * PI
                 val reach = 1.25f + (0.38f + 0.42f * lowBatterySeverity) * glitchHash(glitchSeed, i, 37)
                 arcPath.reset()
                 for (step in 0..4) {
@@ -1067,7 +1654,7 @@ class GhostEye {
         eyeFlicker: Float,
     ) {
         val intensity = ((thermalStress - 0.22f) / 0.78f).coerceIn(0f, 1f)
-        val pulse = 0.72f + 0.28f * sin(phase * (6.0 + intensity * 8.0) * PI).toFloat()
+        val pulse = 0.72f + 0.28f * harmonicPulse(phase, slowCycles = 3, fastCycles = 7, blend = intensity)
         val auraColor = blendColor(THERMAL_STRESS_WARM, THERMAL_STRESS_HOT, intensity)
         val alpha = (82f * intensity * pulse * eyeFlicker).toInt().coerceIn(0, 170)
         if (alpha <= 4) return
@@ -1096,8 +1683,7 @@ class GhostEye {
         phase: Float,
     ) {
         val stress = thermalStress.coerceIn(0f, 1f)
-        val pulseFreq = 6.0 + stress * 10.0
-        val pulse = 0.58f + 0.42f * sin(phase * pulseFreq * PI).toFloat()
+        val pulse = 0.58f + 0.42f * harmonicPulse(phase, slowCycles = 3, fastCycles = 8, blend = stress)
         val warmColor = blendColor(THERMAL_STRESS_WARM, THERMAL_STRESS_HOT, stress)
         val coreHotColor = blendColor(warmColor, Color.WHITE, 0.65f)
 
@@ -1113,7 +1699,13 @@ class GhostEye {
         for (i in 0 until veinCount) {
             val baseAngle = i * (2.0 * PI / veinCount) + 0.35 + sin(phase * 4.0 * PI + i * 1.7) * 0.04 * stress
             val reach = 0.34f + (0.24f + 0.14f * ((i * 37) % 5) / 4f) * stress
-            val localPulse = 0.65f + 0.35f * sin(phase * (pulseFreq + 2.0) * PI + i * 1.3).toFloat()
+            val localPulse = 0.65f + 0.35f * harmonicPulse(
+                phase = phase,
+                slowCycles = 4,
+                fastCycles = 9,
+                blend = stress,
+                offsetRad = i * 1.3,
+            )
             arcPath.reset()
             val segments = 3
             for (step in 0..segments) {
@@ -1142,11 +1734,11 @@ class GhostEye {
         paint.color = withAlpha(coreHotColor, (150f * stress * pulse * eyeFlicker).toInt().coerceIn(0, 235))
         canvas.drawCircle(0f, 0f, innerR, paint)
 
-        // 3. Strained segmented thermal-pressure collar inside the lens perimeter
+        // 3. Strained segmented thermal-pressure collar inside the lens perimeter (6-fold 60° symmetry)
         val ringR = 0.565f - 0.015f * pulse * stress
         val segCount = 6
         val arcSpan = 26f + 16f * stress
-        val rotationDeg = (phase * (35f + 55f * stress)) % 360f
+        val rotationDeg = thermalCollarRotationDeg(phase)
         paint.strokeWidth = 0.016f + 0.014f * stress
         paint.color = withAlpha(warmColor, (135f * stress * pulse * eyeFlicker).toInt().coerceIn(0, 225))
         for (s in 0 until segCount) {
@@ -1290,21 +1882,60 @@ class GhostEye {
         paint.style = Paint.Style.FILL
     }
 
-    private companion object {
-        const val LOW_BATTERY_WARN_COLOR: Int = 0xffff3d2e.toInt()
-        const val THERMAL_STRESS_WARM: Int = 0xffff8a2b.toInt()
-        const val THERMAL_STRESS_HOT: Int = 0xffff331f.toInt()
-        const val FLASHLIGHT_BEAM_WHITE: Int = 0xfffffaf0.toInt()
+    internal companion object {
+        private const val LOW_BATTERY_WARN_COLOR: Int = 0xffff3d2e.toInt()
+        private const val THERMAL_STRESS_WARM: Int = 0xffff8a2b.toInt()
+        private const val THERMAL_STRESS_HOT: Int = 0xffff331f.toInt()
+        private const val FLASHLIGHT_BEAM_WHITE: Int = 0xfffffaf0.toInt()
+        private const val NOTIFICATION_BEACON_ACCENT: Int = 0xffffd166.toInt()
 
-        fun glitchHash(seed: Int, a: Int, b: Int): Float {
+        /**
+         * Returns the continuous rotation angle in radians for the 12 alternating long/short
+         * radial ticks of the Female iris filigree. Sweeps exactly `PI / 3` (`60°`, one full
+         * alternating pair) per `phase` wrap (`0..1`) so every wrap is seamless with zero reset.
+         */
+        fun femaleIrisFiligreeRotationRad(phase: Float): Double {
+            val wrapped = ((phase % 1f) + 1f) % 1f
+            return wrapped * (PI / 3.0)
+        }
+
+        /**
+         * Returns the continuous rotation angle in degrees for the 6-segment thermal collar.
+         * Sweeps exactly `60°` (`360° / 6`) per `phase` wrap so every wrap is seamless.
+         */
+        fun thermalCollarRotationDeg(phase: Float): Float {
+            val wrapped = ((phase % 1f) + 1f) % 1f
+            return wrapped * 60f
+        }
+
+        /**
+         * Blends two phase-locked integer harmonics (`slowCycles` and `fastCycles` complete `2π`
+         * revolutions per `phase` wrap) so intensity changes smoothly shift pulse character without
+         * rewinding or snapping at `phase = 1 -> 0`.
+         */
+        fun harmonicPulse(
+            phase: Float,
+            slowCycles: Int,
+            fastCycles: Int,
+            blend: Float,
+            offsetRad: Double = 0.0,
+        ): Float {
+            val wrapped = ((phase % 1f) + 1f) % 1f
+            val t = blend.coerceIn(0f, 1f)
+            val slow = sin(wrapped * 2.0 * PI * slowCycles + offsetRad).toFloat()
+            val fast = sin(wrapped * 2.0 * PI * fastCycles + offsetRad).toFloat()
+            return slow * (1f - t) + fast * t
+        }
+
+        private fun glitchHash(seed: Int, a: Int, b: Int): Float {
             val raw = sin(seed * 0.0137 + a * 12.9898 + b * 78.233) * 43758.5453
             return (raw - floor(raw)).toFloat()
         }
 
-        fun withAlpha(color: Int, alpha: Int): Int =
+        private fun withAlpha(color: Int, alpha: Int): Int =
             Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
-        fun blendColor(from: Int, to: Int, ratio: Float): Int {
+        private fun blendColor(from: Int, to: Int, ratio: Float): Int {
             val t = ratio.coerceIn(0f, 1f)
             val r = (Color.red(from) + (Color.red(to) - Color.red(from)) * t).toInt()
             val g = (Color.green(from) + (Color.green(to) - Color.green(from)) * t).toInt()

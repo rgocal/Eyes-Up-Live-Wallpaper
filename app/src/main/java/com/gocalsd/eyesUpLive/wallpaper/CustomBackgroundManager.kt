@@ -5,14 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Matrix
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
-import android.os.Build
-import android.graphics.ImageDecoder
 import androidx.core.graphics.scale
 import java.io.File
 import java.io.FileOutputStream
@@ -36,10 +33,9 @@ internal data class CropBounds(
  * backgrounds.
  *
  * ### Internal Mechanics
- * - **Safe Import**: [importFromUri] decodes with EXIF orientation normalization (via `ImageDecoder`
- *   on API 28+ or `BitmapFactory` + `ExifInterface` on older APIs), caps dimensions at
- *   [MAX_STORED_DIMENSION], and atomically writes `custom_background.jpg` inside app-private
- *   `filesDir`.
+ * - **Safe Import**: [importFromUri] decodes with native EXIF orientation normalization via
+ *   `ImageDecoder`, caps dimensions at [MAX_STORED_DIMENSION], and atomically writes
+ *   `custom_background.jpg` inside app-private `filesDir`.
  * - **Blur Pipeline**: [loadPreparedBitmap] scales down to [MAX_BLUR_WORK_DIMENSION] when blur is
  *   active and executes [blurPixels] — a 3-pass separable sliding-window box blur approximating a
  *   Gaussian blur in `O(width * height)` time independent of radius.
@@ -297,81 +293,21 @@ internal object CustomBackgroundManager {
 
     private fun decodeOrientedBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val size = info.size
-                    val largest = max(size.width, size.height)
-                    if (largest > maxDim) {
-                        val scale = maxDim.toFloat() / largest.toFloat()
-                        decoder.setTargetSize(
-                            (size.width * scale).roundToInt().coerceAtLeast(1),
-                            (size.height * scale).roundToInt().coerceAtLeast(1),
-                        )
-                    }
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val size = info.size
+                val largest = max(size.width, size.height)
+                if (largest > maxDim) {
+                    val scale = maxDim.toFloat() / largest.toFloat()
+                    decoder.setTargetSize(
+                        (size.width * scale).roundToInt().coerceAtLeast(1),
+                        (size.height * scale).roundToInt().coerceAtLeast(1),
+                    )
                 }
-            } else {
-                decodeLegacyOrientedBitmap(context, uri, maxDim)
             }
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun decodeLegacyOrientedBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
-        val resolver = context.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val raw = resolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, decodeOpts)
-        } ?: return null
-
-        val orientation = try {
-            resolver.openInputStream(uri)?.use {
-                ExifInterface(it).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-        } catch (_: Exception) {
-            ExifInterface.ORIENTATION_NORMAL
-        }
-
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-            else -> Unit
-        }
-        val rotated = if (!matrix.isIdentity) {
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
-                if (it !== raw) raw.recycle()
-            }
-        } else {
-            raw
-        }
-
-        val largest = max(rotated.width, rotated.height)
-        return if (largest > maxDim) {
-            val scale = maxDim.toFloat() / largest.toFloat()
-            rotated.scale(
-                (rotated.width * scale).roundToInt().coerceAtLeast(1),
-                (rotated.height * scale).roundToInt().coerceAtLeast(1),
-            ).also {
-                if (it !== rotated) rotated.recycle()
-            }
-        } else {
-            rotated
         }
     }
 

@@ -1,11 +1,11 @@
-package com.gocalsd.eyesUpLive.shell
+package com.gocalsd.eyesUpLive.shell.motion
 
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Separated kinematic state for [SphereGhostShell], driving outer orbital quadrants, inner gimbal
+ * Separated kinematic state for [com.gocalsd.eyesUpLive.shell.SphereGhostShell], driving outer orbital quadrants, inner gimbal
  * rotation, rear silhouette counter-orbit, and top/bottom polar caps independently.
  */
 internal data class SphereShellMotion(

@@ -293,6 +293,101 @@ class FloraShellEffect {
         drawFloraBlossom(canvas, paint, bx2, by2, scale = 0.18f, rotationDeg = midAngleDeg + 32f - leafSway * 0.4f, growth = (floraLevel - 0.58f) / 0.35f, flare = floraFlare, variant = (index + 2) % 3)
     }
 
+    /**
+     * Generic botanical growth (moss tufts, winding vine, leaves, and blossoms) adapted to any
+     * shell segment [segmentPath]. Optionally accepts a custom [vinePath]; otherwise synthesizes a
+     * winding S-curve across the segment bounds.
+     */
+    fun drawSegment(
+        canvas: Canvas,
+        paint: Paint,
+        segmentPath: Path,
+        shimmer: Float,
+        floraLevel: Float,
+        floraFlare: Float,
+        seed: Int,
+        vinePath: Path? = null,
+    ) {
+        if (floraLevel <= 0.01f) return
+        val bounds = android.graphics.RectF()
+        segmentPath.computeBounds(bounds, true)
+        if (bounds.isEmpty) return
+
+        val sway = sin(shimmer * 2.0 * PI + seed * 0.41).toFloat() * (0.025f + 0.075f * floraFlare)
+        val span = maxOf(bounds.width(), bounds.height()).coerceAtLeast(0.5f)
+        canvas.withClip(segmentPath) {
+            for (i in 0 until 3) {
+                val mx = bounds.left + bounds.width() * (0.2f + 0.6f * ShellEffectUtils.surgeHash(seed, i, 7))
+                val my = bounds.top + bounds.height() * (0.2f + 0.6f * ShellEffectUtils.surgeHash(seed, i, 19))
+                drawMossPatch(
+                    this,
+                    paint,
+                    mx,
+                    my,
+                    maxRadius = span * 0.34f,
+                    level = (floraLevel - i * 0.08f) * 1.1f,
+                    seed = seed + i * 13,
+                )
+            }
+        }
+
+        val resolvedVine = vinePath ?: Path().apply {
+            val sx = bounds.left + bounds.width() * 0.22f
+            val sy = bounds.top + bounds.height() * 0.22f
+            val ex = bounds.left + bounds.width() * 0.78f + sway * 0.5f
+            val ey = bounds.top + bounds.height() * 0.78f + sway * 0.5f
+            moveTo(sx, sy)
+            cubicTo(
+                bounds.left + bounds.width() * 0.78f,
+                bounds.top + bounds.height() * 0.28f,
+                bounds.left + bounds.width() * 0.22f,
+                bounds.top + bounds.height() * 0.72f,
+                ex,
+                ey,
+            )
+        }
+        val vineGrowth = ((floraLevel - 0.12f) / 0.55f).coerceIn(0f, 1f)
+        if (vineGrowth > 0.02f) {
+            drawGrowingVine(canvas, paint, resolvedVine, vineGrowth, strokeWidth = 0.046f)
+        }
+
+        val pm = PathMeasure(resolvedVine, false)
+        val totalLen = pm.length
+        if (totalLen > 0.05f) {
+            val pos = FloatArray(2)
+            val tan = FloatArray(2)
+            val leafSway = sway * 340f
+            for ((idx, frac) in floatArrayOf(0.28f, 0.55f, 0.80f).withIndex()) {
+                pm.getPosTan(totalLen * frac, pos, tan)
+                val baseAngle = (kotlin.math.atan2(tan[1].toDouble(), tan[0].toDouble()) * 180.0 / PI).toFloat()
+                val sideAngle = if (idx % 2 == 0) -48f else 48f
+                drawFloraLeaf(
+                    canvas,
+                    paint,
+                    pos[0],
+                    pos[1],
+                    angleDeg = baseAngle + sideAngle + leafSway * (if (idx % 2 == 0) 1f else -1f),
+                    size = 0.22f,
+                    growth = (floraLevel - (0.24f + idx * 0.12f)) / 0.32f,
+                )
+            }
+            for ((idx, frac) in floatArrayOf(0.42f, 0.86f).withIndex()) {
+                pm.getPosTan(totalLen * frac, pos, tan)
+                drawFloraBlossom(
+                    canvas,
+                    paint,
+                    pos[0],
+                    pos[1],
+                    scale = if (idx == 0) 0.21f else 0.18f,
+                    rotationDeg = seed * 17f + idx * 31f + leafSway * 0.4f,
+                    growth = (floraLevel - (0.48f + idx * 0.12f)) / 0.36f,
+                    flare = floraFlare,
+                    variant = (seed + idx) % 3,
+                )
+            }
+        }
+    }
+
     fun drawParticles(
         canvas: Canvas,
         paint: Paint,

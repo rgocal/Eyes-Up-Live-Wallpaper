@@ -6,6 +6,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import androidx.core.graphics.withClip
 import androidx.core.graphics.withSave
@@ -283,6 +284,75 @@ class FrostShellEffect {
         if (isRight || index == 2) {
             val (sx, sy) = polar(-8f, 2.95f)
             drawIceCrystalSpike(canvas, paint, sx, sy, if (isRight) 0.48f else 0.38f, 0.088f, midAngleDeg + 84f, frostLevel, threshold = 0.28f)
+        }
+    }
+
+    /**
+     * Generic frost & ice encrustation for any shell segment [segmentPath] and optional outer
+     * [edges] for hoarfrost needles and protruding ice spikes.
+     */
+    fun drawSegment(
+        canvas: Canvas,
+        paint: Paint,
+        segmentPath: Path,
+        frostLevel: Float,
+        seed: Int,
+        edges: List<ShellEdgeSegment> = emptyList(),
+        heavyCrust: Boolean = false,
+    ) {
+        if (frostLevel <= 0.01f) return
+        val bounds = RectF()
+        segmentPath.computeBounds(bounds, true)
+        if (bounds.isEmpty) return
+        val span = maxOf(bounds.width(), bounds.height()).coerceAtLeast(0.5f)
+        canvas.withClip(segmentPath) {
+            paint.shader = null
+            drawIceGlazePatch(
+                this,
+                paint,
+                cx = bounds.centerX() + (ShellEffectUtils.surgeHash(seed, 1, 3) - 0.5f) * bounds.width() * 0.25f,
+                cy = bounds.centerY() + (ShellEffectUtils.surgeHash(seed, 2, 5) - 0.5f) * bounds.height() * 0.25f,
+                maxRadius = span * 0.78f,
+                frostLevel = frostLevel,
+                threshold = 0f,
+            )
+            val rimeCount = if (heavyCrust) 3 else 2
+            for (i in 0 until rimeCount) {
+                val rx = bounds.left + bounds.width() * (0.2f + 0.6f * ShellEffectUtils.surgeHash(seed, i, 17))
+                val ry = bounds.top + bounds.height() * (0.2f + 0.6f * ShellEffectUtils.surgeHash(seed, i, 29))
+                drawFrostRimePatch(
+                    this,
+                    paint,
+                    cx = rx,
+                    cy = ry,
+                    maxRadius = span * (0.38f + 0.14f * ShellEffectUtils.surgeHash(seed, i, 41)),
+                    frostLevel = frostLevel,
+                    threshold = (0.05f + i * 0.08f).coerceAtMost(0.30f),
+                )
+            }
+        }
+        for ((idx, edge) in edges.withIndex()) {
+            drawHoarfrostEdge(
+                canvas,
+                paint,
+                edge.x1,
+                edge.y1,
+                edge.x2,
+                edge.y2,
+                edge.spikeLength * (if (heavyCrust) 1.12f else 0.85f),
+                edge.needleCount,
+                frostLevel,
+                edge.threshold,
+            )
+            if (idx == 0 || (heavyCrust && idx == 1)) {
+                val mx = (edge.x1 + edge.x2) * 0.5f
+                val my = (edge.y1 + edge.y2) * 0.5f
+                val dx = edge.x2 - edge.x1
+                val dy = edge.y2 - edge.y1
+                val normalAngleDeg = (kotlin.math.atan2(-dx.toDouble(), dy.toDouble()) * 180.0 / PI).toFloat()
+                drawIceCluster(canvas, paint, mx, my, if (heavyCrust) 0.40f else 0.30f, normalAngleDeg, frostLevel, threshold = 0.20f)
+                drawIceCrystalSpike(canvas, paint, mx, my, if (heavyCrust) 0.46f else 0.34f, 0.085f, normalAngleDeg, frostLevel, threshold = 0.28f)
+            }
         }
     }
 

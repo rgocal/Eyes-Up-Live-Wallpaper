@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">EyesUpLive</string>
+    <string name="app_name">EyesUp</string>
     <string name="wallpaper_description">An interactive fan-made Ghost live wallpaper. Unofficial creation not affiliated with or endorsed by Bungie. All Destiny assets belong to Bungie, Inc.</string>
     <string name="disclaimer_button_description">Project disclaimer and app info</string>
     <string name="disclaimer_title">About &amp; Disclaimer</string>
@@ -7,6 +7,14 @@
     <string name="disclaimer_creator_prefix">Created by Ryan Gocal :</string>
     <string name="disclaimer_creator_brand">GocalSD</string>
     <string name="disclaimer_creator_url">https://rgocal.github.io</string>
+    <string name="disclaimer_play_store_prefix">More apps on</string>
+    <string name="disclaimer_play_store_label">Google Play</string>
+    <string name="disclaimer_play_store_url">https://play.google.com/store/apps/dev?id=8934848548747347540</string>
+    <string name="disclaimer_share_release">Share download link</string>
+    <string name="disclaimer_share_chooser_title">Share Eyes Up Live</string>
     <string name="disclaimer_legal_notice">This project is not affiliated with, sponsored by, or endorsed by Bungie, Inc. All Destiny names, likenesses, and assets belong to Bungie, Inc.</string>
     <string name="disclaimer_close">Close</string>
+
+    <!-- Notification Transmission Alerts -->
+    <string name="notification_listener_label">EyesUpLive Transmission Alerts</string>
 </resources>
